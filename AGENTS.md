@@ -1,5 +1,11 @@
 # AGENTS.md
 
+## Fork context
+
+Start with the [fork's current state](context/progress-tracker.md) to see whether
+a task is active. For Codex chat grouping, history reads, or Windows icon
+packaging, use the [fork maintenance notes](context/codex-sidebar.md).
+
 ## Verifying the running UI
 
 When a task needs you to **look at or drive the actual running app** — take a
