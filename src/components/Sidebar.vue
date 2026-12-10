@@ -2,6 +2,8 @@
 import { computed, onMounted, onUnmounted, ref, watch } from 'vue'
 import type { Agent, ProjectInfo } from '../types'
 import { shortName } from '../format'
+import CodexChatTree from './CodexChatTree.vue'
+import type { CodexSidebarRow } from '../api'
 import { t } from '../i18n'
 import { IconRefresh, IconClose, IconCheck, IconTrash, IconSelect, IconGitBranch, agentIcons } from './icons'
 import SidebarFooter from './SidebarFooter.vue'
@@ -18,11 +20,15 @@ const props = defineProps<{
   projPrefs: Record<string, ProjState>
   projectOrder?: string[]
   refreshing?: boolean
+  includeCodexInternal?: boolean
+  includeCodexArchived?: boolean
+  currentSessionId?: string
 }>()
 
 const emit = defineEmits<{
   (e: 'switch-agent', a: Agent): void
   (e: 'select-project', dir: string): void
+  (e: 'open-codex-row', row: CodexSidebarRow): void
   (e: 'context-menu', evt: MouseEvent, p: ProjectInfo): void
   (e: 'open-settings', tab?: 'general' | 'updates'): void
   (e: 'open-tools'): void
@@ -32,6 +38,12 @@ const emit = defineEmits<{
   (e: 'reorder-projects', dirNames: string[]): void
 }>()
 
+const codexView = ref<'default'|'activity'>(localStorage.getItem('codex-sidebar-view')==='activity'?'activity':'default')
+const groupedCodex = computed(() => props.agent==='codex')
+function setCodexView(view:'default'|'activity') {
+  codexView.value=view
+  localStorage.setItem('codex-sidebar-view',view)
+}
 const agentName = computed(() => agentLabel(props.agent))
 // 3 个及以上 agent 时分段控件放不下 icon+文字 —— 收成纯图标，名字挪进 tooltip。
 const switcherIconsOnly = computed(() => visibleAgents.value.length > 2)
@@ -191,6 +203,7 @@ function hideModHint() {
 }
 
 function onShortcutKeydown(e: KeyboardEvent) {
+  if (groupedCodex.value) return
   // 当前按下的是修饰键本身、且此刻恰好只按住 ⌘/Ctrl（无 ⇧/⌥/另一修饰键）→ 延时点亮；
   // 一旦叠加任何实义键（⌘C、⌘5、⌘⇧F…）立即收起——那已是组合键。
   if (isModifierKey(e.key) && isPlainModNumber(e)) showModHintSoon()
@@ -457,19 +470,19 @@ defineExpose({ exitSelect })
         </template>
         <template v-else>
           <span class="sidebar-sub-label">
-            {{ agentName }} ·
-            {{ t('sidebar.projectsCount', { count: projects.length }) }}
+            {{ agentName }}<template v-if="!groupedCodex"> · {{ t('sidebar.projectsCount', { count: projects.length }) }}</template>
           </span>
           <button
             type="button"
             class="sidebar-sub-btn"
+            v-if="!groupedCodex"
             v-tooltip="t('sidebar.addFolder')"
             @click="emit('add-bookmark')"
           >
             <svg viewBox="0 0 16 16" width="14" height="14" fill="currentColor"><path d="M8 2a.75.75 0 0 1 .75.75v4.5h4.5a.75.75 0 0 1 0 1.5h-4.5v4.5a.75.75 0 0 1-1.5 0v-4.5h-4.5a.75.75 0 0 1 0-1.5h4.5v-4.5A.75.75 0 0 1 8 2Z"/></svg>
           </button>
           <button
-            v-if="projects.length > 1"
+            v-if="!groupedCodex && projects.length > 1"
             type="button"
             class="sidebar-sub-btn"
             v-tooltip="t('list.tb.select')"
@@ -491,7 +504,14 @@ defineExpose({ exitSelect })
       </div>
     </div>
 
-    <div class="proj-list">
+    <div v-if="agent === 'codex'" class="codex-view-switch" role="group" :aria-label="t('codexTree.view')">
+      <button :aria-pressed="codexView==='default'" @click="setCodexView('default')">{{ t('codexTree.default') }}</button>
+      <button :aria-pressed="codexView==='activity'" @click="setCodexView('activity')">{{ t('codexTree.activity') }}</button>
+    </div>
+    <CodexChatTree v-if="groupedCodex" :revision="projects" :include-internal="!!includeCodexInternal"
+      :include-archived="!!includeCodexArchived" :current-id="currentSessionId"
+      :view="codexView" @open="emit('open-codex-row', $event)" />
+    <div v-else class="proj-list">
       <template v-for="(entry, index) in groupedEntries" :key="entry.project.dirName">
         <div
           class="proj-item"
@@ -601,3 +621,8 @@ defineExpose({ exitSelect })
     </Teleport>
   </aside>
 </template>
+<style scoped>
+.codex-view-switch { display:flex; gap:2px; padding:2px; margin:0 12px 6px; border-radius:7px; background:var(--hover,rgba(128,128,128,.1)); }
+.codex-view-switch button { flex:1; border:0; background:transparent; color:inherit; font:inherit; font-size:12px; padding:4px; border-radius:5px; cursor:pointer; }
+.codex-view-switch button[aria-pressed=true] { background:var(--surface,Canvas); font-weight:600; box-shadow:0 1px 3px rgba(0,0,0,.1); }
+</style>

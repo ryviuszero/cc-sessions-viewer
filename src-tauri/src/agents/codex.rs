@@ -36,6 +36,8 @@ use crate::util::{
 
 pub struct CodexSource;
 
+#[path = "codex_sidebar.rs"]
+pub mod sidebar;
 #[path = "codex_storage.rs"]
 mod storage;
 #[path = "codex_trash.rs"]
@@ -105,7 +107,7 @@ fn thread_flags_from_fields(
     let source_lc = source.to_lowercase();
     let thread_source_lc = thread_source.unwrap_or_default().to_lowercase();
     let model_lc = model.unwrap_or_default().to_lowercase();
-    let internal = thread_source_lc == "subagent"
+    let internal = matches!(thread_source_lc.as_str(), "subagent" | "guardian_review")
         || source_lc.contains("guardian")
         || model_lc == "codex-auto-review";
     CodexThreadFlags { internal, archived }
@@ -215,7 +217,7 @@ fn discover_sessions_in(
             record
                 .map(|r| r.updated_ms)
                 .filter(|t| *t > 0)
-                .unwrap_or(mt)
+                .unwrap_or_else(|| activity_timestamp(&path, mt, md.len(), &meta))
         } else {
             activity_timestamp(&path, mt, md.len(), &meta)
         };
@@ -2670,6 +2672,21 @@ pub(crate) fn parse_chat_line(line: &str) -> ChatEvent {
     }
 }
 
+fn session_meta_for(
+    candidate: &SessionCandidate,
+    titles: &HashMap<String, TitleIndexEntry>,
+    history: Option<&rusqlite::Connection>,
+) -> Result<SessionMeta, String> {
+    if candidate.projected && candidate.record.is_some()
+        && (storage::is_compressed(&candidate.path)
+            || candidate.path.to_string_lossy().starts_with(storage::VPATH_PREFIX))
+    {
+        return indexed_session(candidate, titles, history.ok_or("Codex history database missing")?);
+    }
+    Ok(scan(&candidate.path, &candidate.meta, titles, mtime_millis(&candidate.path),
+        candidate.modified, candidate.flags))
+}
+
 fn session_page_in(
     root: &Path,
     project_key: &str,
@@ -2694,31 +2711,7 @@ fn session_page_in(
         .iter()
         .skip(offset)
         .take(limit)
-        .map(|candidate| {
-            if candidate.projected
-                && candidate.record.is_some()
-                && (storage::is_compressed(&candidate.path)
-                    || candidate
-                        .path
-                        .to_string_lossy()
-                        .starts_with(storage::VPATH_PREFIX))
-            {
-                return indexed_session(
-                    candidate,
-                    &titles,
-                    history.as_ref().ok_or("Codex history database missing")?,
-                );
-            }
-            let mt = mtime_millis(&candidate.path);
-            Ok(scan(
-                &candidate.path,
-                &candidate.meta,
-                &titles,
-                mt,
-                candidate.modified,
-                candidate.flags,
-            ))
-        })
+        .map(|candidate| session_meta_for(candidate, &titles, history.as_ref()))
         .collect::<Result<Vec<_>, String>>()?;
     Ok(SessionPage { total, sessions })
 }

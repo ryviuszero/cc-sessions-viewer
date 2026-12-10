@@ -111,7 +111,7 @@ const modKey = isMac ? '⌘' : 'Ctrl'
       </button>
 
       <!-- 最近打开过的项目 —— 快捷跳转 -->
-      <div v-if="recentProjects.length" class="welcome-recents">
+      <div v-if="agent !== 'codex' && recentProjects.length" class="welcome-recents">
         <div class="welcome-section">
           <IconHistory />
           <span>{{ t('welcome.recent') }}</span>
@@ -153,7 +153,7 @@ const modKey = isMac ? '⌘' : 'Ctrl'
 
       <!-- 没有最近记录时回退到原提示 -->
       <p v-else class="welcome-hint">
-        {{ t('main.pickProject', { agent: agentLabel(agent) }) }}
+        {{ agent === 'codex' ? t('codexTree.pickChat') : t('main.pickProject', { agent: agentLabel(agent) }) }}
       </p>
     </div>
   </div>

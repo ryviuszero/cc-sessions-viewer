@@ -17,6 +17,8 @@
 
 </div>
 
+**Codex sidebar:** The default view follows the desktop app’s pinned items, custom sections, projects and recent chats. Switch to **Activity view** to open a chat directly from the last seven local calendar days; dates are headings, not folders. Priorities use locally recorded unread and in-progress turns. With archived chats enabled, find them under **Archived** in the default view. Browsing leaves Codex history and read state unchanged. [中文说明](README.zh-CN.md)
+
 https://github.com/user-attachments/assets/9bcb92a8-e5b8-40e5-b492-af252162309b
 
 ---

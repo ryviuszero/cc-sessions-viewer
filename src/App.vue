@@ -312,7 +312,7 @@ const codexSessionOptions = computed(() => ({
 }))
 
 function sessionListOptions() {
-  if (agent.value === 'codex') return codexSessionOptions.value
+  if (agent.value === 'codex') return {...codexSessionOptions.value, localSidebar:true}
   // opencode 有同款「归档」语义（session.time_archived）——挂在同一个偏好上。
   if (agent.value === 'opencode') return { includeCodexArchived: codexShowArchivedSessions.value }
   return undefined
@@ -682,6 +682,7 @@ const topbarContextTitle = computed(() => {
   if (showTrash.value) return t('sidebar.trash')
   if (showExportHistory.value) return t('sidebar.history')
   if (showPricing.value) return t('sidebar.pricing')
+  if (agent.value === 'codex' && openSession.value) return activeAgentLabel.value
   return activeProject.value ? shortName(activeProject.value.displayPath) : activeAgentLabel.value
 })
 const topbarContextMeta = computed(() => {
@@ -1703,7 +1704,7 @@ function switchAgent(a: Agent) {
   })
 }
 
-async function selectProject(dir: string, opts: { activateTerminal?: boolean } = {}) {
+async function selectProject(dir: string, opts: { activateTerminal?: boolean; openingChat?: boolean } = {}) {
   // 选项目 = 回会话去。工具管理这时可能盖在主区上（侧栏被它顶掉了，所以进来的只会是
   // 快捷键 / 全局搜索这类路径），不收掉的话用户点完什么都看不见。
   showTools.value = false
@@ -1774,7 +1775,7 @@ async function selectProject(dir: string, opts: { activateTerminal?: boolean } =
   }
   // 上次停在 TUI（wasTui）→ 无条件恢复那一个终端/会话 tab 的激活态（不止 sidebar 显式点击，
   // 切 agent 走的 selectProject 也要），与 view tab 恢复对称，修复「终端/会话 tab 切换后掉回 List」。
-  if (shouldActivateTerminal || remembered?.wasTui) await maybeActivateProjectTui(dir, rememberedTui)
+  if (!opts.openingChat && (shouldActivateTerminal || remembered?.wasTui)) await maybeActivateProjectTui(dir, rememberedTui)
 }
 
 async function loadMore() {
@@ -4788,6 +4789,28 @@ onUnmounted(() => {
 
 // 全局搜索命中：跳到对应项目并打开会话；正文命中再滚到目标消息并触发闪烁动画。
 // 如果命中所在项目不在已加载列表里（极少见 —— list_projects 通常涵盖全部），
+// Keep real cwd and the original transcript when opening from the logical tree.
+let sidebarOpenRequest = 0
+async function openCodexSidebarRow(row: api.CodexSidebarRow) {
+  const request = ++sidebarOpenRequest
+  const { includeCodexInternal, includeCodexArchived } = codexSessionOptions.value
+  try {
+    const s = await api.codexSidebarSession(row.id, includeCodexInternal, includeCodexArchived)
+    if (request !== sidebarOpenRequest || agent.value !== 'codex') return
+    showTools.value = false
+    showStats.value = false
+    showTrash.value = false
+    showExportHistory.value = false
+    showPricing.value = false
+    sessionStatsTarget.value = null
+    // selectProject sets the current directory immediately; opening a transcript needn't wait for its neighbors.
+    const list = activeDir.value !== row.cwd ? selectProject(row.cwd, {openingChat:true}) : undefined
+    if (request === sidebarOpenRequest && agent.value === 'codex' && activeDir.value === row.cwd) await Promise.all([list, openChat(s)])
+  } catch (e) {
+    if (request === sidebarOpenRequest && agent.value === 'codex') notify(t('toast.readFail', { e: String(e) }), true)
+  }
+}
+
 // 先刷一次项目列表再跳。
 async function onGlobalSearchOpen(hit: SearchHit) {
   setActiveTui(null)
@@ -5013,6 +5036,10 @@ provide<PaneActions>(PaneActionsKey, {
       :show-trash="showTrash"
       :proj-prefs="projPrefs"
       :project-order="currentProjectOrder"
+      :include-codex-internal="codexSessionOptions.includeCodexInternal"
+      :include-codex-archived="codexSessionOptions.includeCodexArchived"
+      :current-session-id="openSession?.id"
+      @open-codex-row="openCodexSidebarRow"
       :refreshing="refreshing"
       @switch-agent="switchAgent"
       @select-project="(dir) => selectProject(dir, { activateTerminal: true })"

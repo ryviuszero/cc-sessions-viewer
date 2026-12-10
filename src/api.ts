@@ -17,6 +17,7 @@ import type {
   ProjectSearchResults,
   ProjectInfo,
   SessionPage,
+  SessionMeta,
   Msg,
   StatsRange,
   StatsScope,
@@ -65,9 +66,42 @@ export interface BackgroundMediaExport {
 }
 
 export interface CodexVisibilityOptions {
+  localSidebar?: boolean
   includeCodexInternal?: boolean
   includeCodexArchived?: boolean
 }
+
+export interface CodexSidebarRow {
+  id: string
+  cwd: string
+  title: string
+  projectId: string | null
+  createdMs: number | null
+  modified: number
+  archived: boolean
+  unread: boolean
+  running: boolean
+  scheduled: boolean
+}
+export interface CodexLayout {
+  sections: { id: string; name: string; items: string[]; collapsed: boolean }[]
+  pinned: string[]
+  sectionOrder: string[]
+  projectOrder: string[]
+  projectThreads: Record<string, string[]>
+  projectExpanded: Record<string, boolean>
+  collapsed: string[]
+  flat: boolean
+}
+export interface CodexSidebarIndex {
+  layout: CodexLayout
+  projects: Record<string, { name: string; rootPaths: string[] }>
+  rows: CodexSidebarRow[]
+}
+export const codexSidebarIndex = (includeCodexInternal: boolean, includeCodexArchived: boolean) =>
+  invoke<CodexSidebarIndex>('codex_sidebar_index', { includeCodexInternal, includeCodexArchived })
+export const codexSidebarSession = (id: string, includeCodexInternal: boolean, includeCodexArchived: boolean) =>
+  invoke<SessionMeta>('codex_sidebar_session', { id, includeCodexInternal, includeCodexArchived })
 
 export const listProjects = (
   agent: Agent,
@@ -158,7 +192,7 @@ export const listSessions = (
   limit: number,
   options: CodexVisibilityOptions = {},
 ) =>
-  invoke<SessionPage>('list_sessions', {
+  invoke<SessionPage>(agent==='codex' && options.localSidebar ? 'codex_sidebar_page' : 'list_sessions', {
     agent,
     projectKey,
     offset,

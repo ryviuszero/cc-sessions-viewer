@@ -270,6 +270,21 @@ fn inject_worktrees(agent: &str, out: &mut Vec<ProjectInfo>) {
     }
 }
 
+fn synthetic_session_page(
+    project_key: &str,
+    offset: usize,
+    limit: usize,
+) -> Option<Result<SessionPage, String>> {
+    if let Some(dir) = project_key.strip_prefix("bookmark:") {
+        return Some(bookmarks::list_sessions_in_dir(dir, offset, limit));
+    }
+    // Worktree placeholders have no transcript until a real session exists.
+    if project_key.starts_with("worktree:") || project_key.starts_with("worktree-root:") {
+        return Some(Ok(SessionPage { total: 0, sessions: vec![] }));
+    }
+    None
+}
+
 #[tauri::command(async)]
 fn list_sessions(
     agent: String,
@@ -279,16 +294,8 @@ fn list_sessions(
     include_codex_internal: bool,
     include_codex_archived: bool,
 ) -> Result<SessionPage, String> {
-    if let Some(bm_path) = project_key.strip_prefix("bookmark:") {
-        return bookmarks::list_sessions_in_dir(bm_path, offset, limit);
-    }
-    // 零会话 worktree 及合成父项目的 key —— 自身无 transcript，返回空页。worktree 跑过会话后
-    // 会以普通项目 key 出现（display_path 命中），不再走这里。
-    if project_key.starts_with("worktree:") || project_key.starts_with("worktree-root:") {
-        return Ok(SessionPage {
-            total: 0,
-            sessions: vec![],
-        });
+    if let Some(page) = synthetic_session_page(&project_key, offset, limit) {
+        return page;
     }
     agents::source(&agent)?.list_sessions(
         &project_key,
@@ -2667,6 +2674,9 @@ pub fn run() {
     builder
         .invoke_handler(tauri::generate_handler![
             list_projects,
+            agents::codex::sidebar::codex_sidebar_index,
+            agents::codex::sidebar::codex_sidebar_page,
+            agents::codex::sidebar::codex_sidebar_session,
             app_storage::data_directory,
             app_storage::change_data_directory,
             app_storage::reset_data_directory,

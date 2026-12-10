@@ -41,7 +41,7 @@ pub(super) fn newest_db(root: &Path, prefix: &str) -> Option<PathBuf> {
         .map(|(_, path)| path)
 }
 
-fn open_readonly(path: &Path) -> Result<Connection, String> {
+pub(super) fn open_readonly(path: &Path) -> Result<Connection, String> {
     let conn = Connection::open_with_flags(
         path,
         OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
@@ -52,7 +52,7 @@ fn open_readonly(path: &Path) -> Result<Connection, String> {
     Ok(conn)
 }
 
-fn columns(conn: &Connection, table: &str) -> Result<HashSet<String>, String> {
+pub(super) fn columns(conn: &Connection, table: &str) -> Result<HashSet<String>, String> {
     let mut stmt = conn
         .prepare(&format!("PRAGMA table_info({table})"))
         .map_err(|e| e.to_string())?;
