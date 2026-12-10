@@ -61,7 +61,7 @@ Sessions Viewer は、ローカルのエージェントセッション履歴を�
 
 ### 対応するセッションソース
 
-Claude Code、Codex、Grok Build、Kimi Code、Pi、Antigravity CLI、opencode に対応します。7 つとも履歴閲覧・検索・エクスポート・ターミナル再開に対応し、内蔵チャットは Claude Code と Codex のみです。使用量の統計は記録されたフィールドに依存し、対応する Antigravity の記録には含まれません。
+Claude Code、Codex、Grok Build、Kimi Code、Pi、Antigravity CLI、opencode に対応します。7 つとも履歴閲覧・検索・エクスポート・ターミナル再開に対応し、内蔵チャットは Claude Code と Codex のみです。Antigravity はローカルの生成データベースから使用量を読み取ります。会話本文しかない場合は、表示可能な返信を別に数え、トークン数や費用は推計しません。
 
 それぞれがセッションをディスクのどこに保存するか、ターミナルから記録を読むコマンドとあわせて [sessions-viewer.js-bridge.com/ja/agents/](https://sessions-viewer.js-bridge.com/ja/agents/) にまとめています。
 

@@ -196,7 +196,10 @@ export interface ProjectStats {
   displayPath: string
   sessionCount: number
   messageCount: number
+  transcriptResponseCount: number
+  unpricedCallCount: number
   callCount: number
+  unmeteredCallCount: number
   usage: UsageSummary
   costUsd: number
   lastModified: number
@@ -220,6 +223,9 @@ export interface SessionStat {
   projectDisplay: string
   title: string
   lastModified: number
+  transcriptResponseCount: number
+  unpricedCallCount: number
+  unmeteredCallCount: number
   callCount: number
   usage: UsageSummary
   costUsd: number
@@ -266,6 +272,10 @@ export interface AgentStats {
   scope: 'all' | Agent | string
   sessionCount: number
   messageCount: number
+  unmeteredCallCount: number
+  transcriptResponseCount: number
+  sourceDirectory?: string
+  unreadableSources?: number
   callCount: number
   daysActive: number
   usage: UsageSummary
@@ -274,8 +284,10 @@ export interface AgentStats {
   unpricedCallCount: number
   /** 使用 Grok 官方旗舰价格兜底估算的真实 API 调用数。 */
   estimatedCallCount: number
-  /** Pi persisted `usage.cost.total` calls. */
+  /** Calls with a recorded dollar amount. */
   recordedCallCount: number
+  reviewIncludedCount?: number
+  reviewReferenceCount?: number
   /** Calls priced by the strict provider/model catalog fallback. */
   catalogCallCount: number
   cacheHitRate: number

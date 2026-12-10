@@ -415,6 +415,7 @@ function chooseNavigatorSession(session: SessionMeta, e: MouseEvent) {
           @select-project="actions.selectProject"
           @switch-agent="actions.switchAgent"
           @open-repo="actions.openRepo"
+          @open-agy-history="actions.openAgyHistory"
         />
 
         <!-- 列表层：选中项目后常驻挂载，只用 v-show 藏（理由见 showSessionsList）。

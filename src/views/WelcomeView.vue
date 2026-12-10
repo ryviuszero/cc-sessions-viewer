@@ -1,5 +1,7 @@
 <script setup lang="ts">
 import { computed } from 'vue'
+import AgyHistory from '../components/AgyHistory.vue'
+import type { AgyHistoryRow } from '../api'
 import type { Agent, ProjectInfo } from '../types'
 import { shortName } from '../format'
 import { t } from '../i18n'
@@ -27,10 +29,11 @@ const emit = defineEmits<{
   (e: 'select-project', dir: string): void
   (e: 'switch-agent', a: Agent): void
   (e: 'open-repo'): void
+  (e: 'open-agy-history', row:AgyHistoryRow): void
 }>()
 
 // 与侧栏 agent-switch 同规则：3 个及以上 agent 时分段控件放不下 icon+文字。
-const iconsOnly = computed(() => visibleAgents.value.length > 2)
+const iconsOnly = computed(() => props.agent !== 'agy' && visibleAgents.value.length > 2)
 
 // 最近打开过的项目：拿 recents 里的 dirName 去当前 projects 取真身，
 // 过滤掉已删除 / 换 agent 后不存在的（getRecents 读 recents.value，computed 自动随它刷新）。
@@ -47,9 +50,9 @@ const modKey = isMac ? '⌘' : 'Ctrl'
 </script>
 
 <template>
-  <div class="welcome">
+  <div class="welcome" :class="{ 'welcome-agy': agent === 'agy' }">
     <!-- 滚动公告 -->
-    <div class="welcome-announcement">
+    <div v-if="agent !== 'agy'" class="welcome-announcement">
       <div class="announcement-icon">
         <IconInfo />
       </div>
@@ -73,8 +76,8 @@ const modKey = isMac ? '⌘' : 'Ctrl'
       <IconGithub />
     </button>
     <div class="welcome-inner">
-      <div class="welcome-logo"><img :src="appIcon" alt="" /></div>
-      <h1 class="welcome-title">Sessions Viewer</h1>
+      <div v-if="agent !== 'agy'" class="welcome-logo"><img :src="appIcon" alt="" /></div>
+      <h1 class="welcome-title">{{ agent === 'agy' ? 'Antigravity' : 'Sessions Viewer' }}</h1>
 
       <!-- 当前 agent 切换；≥3 个时收成纯图标（名字进 tooltip），与侧栏切换器同规则 -->
       <div
@@ -87,6 +90,8 @@ const modKey = isMac ? '⌘' : 'Ctrl'
           :key="a"
           class="welcome-agent"
           :class="{ active: a === agent }"
+          :aria-label="agentLabel(a)"
+          :aria-pressed="agent === a"
           v-tooltip="iconsOnly ? agentLabel(a) : ''"
           @click="emit('switch-agent', a)"
         >
@@ -111,7 +116,8 @@ const modKey = isMac ? '⌘' : 'Ctrl'
       </button>
 
       <!-- 最近打开过的项目 —— 快捷跳转 -->
-      <div v-if="agent !== 'codex' && recentProjects.length" class="welcome-recents">
+      <AgyHistory v-if="agent === 'agy'" :revision="projects" @open="emit('open-agy-history',$event)" />
+      <div v-else-if="agent !== 'codex' && recentProjects.length" class="welcome-recents">
         <div class="welcome-section">
           <IconHistory />
           <span>{{ t('welcome.recent') }}</span>
@@ -158,3 +164,12 @@ const modKey = isMac ? '⌘' : 'Ctrl'
     </div>
   </div>
 </template>
+
+<style scoped>
+.welcome-agy { overflow-y:auto; align-items:flex-start; padding:clamp(20px,4vw,52px) 24px 28px; }
+.welcome-agy .welcome-inner { max-width:700px; align-items:flex-start; }
+.welcome-agy .welcome-title { font-size:clamp(22px,3vw,30px); margin:0 0 14px; letter-spacing:-.025em; }
+.welcome-agy .welcome-agents { width:max-content; max-width:100%; flex-wrap:wrap; }
+.welcome-agy .welcome-agent { flex:0 1 auto; padding-inline:10px; }
+.welcome-agy .welcome-search-hint { max-width:none; margin-bottom:0; }
+</style>

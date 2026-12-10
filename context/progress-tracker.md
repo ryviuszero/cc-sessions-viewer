@@ -1,8 +1,8 @@
 # Fork 当前状态
 
-**2026-12-10｜维护阶段。** [个人 fork](https://github.com/ryviuszero/cc-sessions-viewer) 的 `main` 已推送 [`9fc83ae`](https://github.com/ryviuszero/cc-sessions-viewer/commit/9fc83ae10d8e7ec7e6044ab8965a1ba6e517d329)，基于 [上游 v0.6.3](https://github.com/jerrywu001/cc-sessions-viewer/tree/v0.6.3)。这次交付包括 Codex 默认视图、活动视图和高清 Windows 图标；Windows 可执行文件已在本地构建，没有为这次提交发布 GitHub Release。
+**已完成：[Spec 01 · Antigravity 历史对话与入口顺序](specs/01-antigravity-history-and-agent-order.md)。** 2026-12-10 已完成实现和 Windows 试用验证。Antigravity 首页可直接打开 IDE/CLI 聊天；全新配置按 Antigravity、Codex、Pi、Claude 排序，已有有效偏好保留。统计概览按相同顺序提供范围，Antigravity 优先读取本地逐次生成账本，没有可用计量时才单列正文回复；Codex 纳入活跃和已归档的压缩记录，按事件日期归属，以响应 ID 去重。托盘与统计页共用新版 Codex 计量口径；托盘布局与支持的数据来源未变。费用区分日志中记录的金额、按历史认证证据判定的套餐内审核，以及按价目表（审核模型必要时参考 Luna）得出的估算；估算不是实付。Windows x64 便携包与同源码的独立标识验证实例已构建；后者在无 CLI 历史的本机直接打开了 IDE 原对话，并验证了统计范围与 Codex 双视图。
 
-**当前任务：无。** 没有待续做的实施步骤或已知阻塞。上游 [设计方案](../docs/plan/) 是背景资料，不是这个 fork 的待办。
+**最近交付：** [个人 fork](https://github.com/ryviuszero/cc-sessions-viewer) 基于[上游 v0.6.3](https://github.com/jerrywu001/cc-sessions-viewer/tree/v0.6.3)。[`9fc83ae`](https://github.com/ryviuszero/cc-sessions-viewer/commit/9fc83ae10d8e7ec7e6044ab8965a1ba6e517d329) 已交付 Codex 双视图和高清 Windows 图标，已在本地构建，未为该提交发布 GitHub Release。[`b22cd91`](https://github.com/ryviuszero/cc-sessions-viewer/commit/b22cd914c79c92c6e9cb1ecfd4b943aa9146a4c6) 已建立项目上下文。上游[设计方案](../docs/plan/)不是这个 fork 的待办。
 
 | 接手时要回答的问题 | 从哪里开始 |
 | --- | --- |

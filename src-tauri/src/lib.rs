@@ -2674,6 +2674,7 @@ pub fn run() {
     builder
         .invoke_handler(tauri::generate_handler![
             list_projects,
+            agents::agy::agy_history_page,
             agents::codex::sidebar::codex_sidebar_index,
             agents::codex::sidebar::codex_sidebar_page,
             agents::codex::sidebar::codex_sidebar_session,

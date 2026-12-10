@@ -38,6 +38,9 @@ use crate::util::{
     text_block, validate_rename_name,
 };
 
+#[path = "agy_usage.rs"]
+mod meter;
+
 pub struct AgySource;
 
 // ── 路径帮助 ──
@@ -84,9 +87,9 @@ fn conversations_in(sources: &[(PathBuf, bool)]) -> Vec<(String, PathBuf, bool)>
             let logs = entry.path().join(".system_generated").join("logs");
             let transcript = logs.join("transcript.jsonl");
             let full = logs.join("transcript_full.jsonl");
-            let path = if transcript.is_file() {
+            let path = if readable_len(&transcript).is_some() {
                 transcript
-            } else if full.is_file() {
+            } else if readable_len(&full).is_some() {
                 full
             } else {
                 continue;
@@ -100,26 +103,21 @@ fn conversations_in(sources: &[(PathBuf, bool)]) -> Vec<(String, PathBuf, bool)>
     out
 }
 
+fn readable_len(path: &Path) -> Option<u64> {
+    let md = fs::File::open(path).ok()?.metadata().ok()?;
+    (md.is_file() && md.len() > 0).then(|| md.len())
+}
+
 /// Either file may be the discovery entry. Select the fuller existing sibling
 /// even if a full-only session later gains a new rolling transcript.
 fn preferred_transcript(path: &Path) -> PathBuf {
     let normal = path.with_file_name("transcript.jsonl");
     let full = path.with_file_name("transcript_full.jsonl");
-    if !normal.is_file() {
-        return if full.is_file() {
-            full
-        } else {
-            path.to_path_buf()
-        };
-    }
-    if !full.is_file() {
-        return normal;
-    }
-    let size = |p: &Path| fs::metadata(p).map(|md| md.len()).unwrap_or(0);
-    if size(&full) >= size(&normal) {
-        full
-    } else {
-        normal
+    match (readable_len(&normal), readable_len(&full)) {
+        (Some(n), Some(f)) if n > f => normal,
+        (_, Some(_)) => full,
+        (Some(_), None) => normal,
+        (None, None) => path.to_path_buf(),
     }
 }
 
@@ -815,14 +813,8 @@ fn read_turns(fp: &Path) -> Vec<Turn> {
                     timestamp_ms: ts_ms,
                     ..Default::default()
                 });
-                // 只有最终结果（有 content/thinking/tool_calls）才计一次 call
-                let has_substance = v
-                    .get("content")
-                    .and_then(Value::as_str)
-                    .is_some_and(|s| !s.trim().is_empty())
-                    || v.get("thinking").is_some()
-                    || v.get("tool_calls").is_some();
-                if has_substance {
+                // A transcript has visible messages, not provider-call telemetry.
+                if v.get("content").and_then(Value::as_str).is_some_and(|s| !s.trim().is_empty()) {
                     let mut tools: Vec<String> = Vec::new();
                     if let Some(calls) = v.get("tool_calls").and_then(Value::as_array) {
                         for c in calls {
@@ -832,14 +824,15 @@ fn read_turns(fp: &Path) -> Vec<Turn> {
                         }
                     }
                     turn.calls.push(CallRecord {
-                        call_count: 1,
+                        at_ms: u64::try_from(ts_ms).ok().filter(|v|*v>0),
+                        call_count: 0,
                         model: String::new(),
                         message_id: None,
                         usage: UsageSummary::default(),
                         cost_usd: 0.0,
                         pricing_missing: false,
                         pricing_estimated: false,
-                        cost_source: crate::stats::types::CostSource::Unknown,
+                        cost_source: crate::stats::types::CostSource::TranscriptOnly,
                         tools,
                         bash_commands: Vec::new(),
                         mcp_servers: Vec::new(),
@@ -878,6 +871,166 @@ fn extract_bash_command(content: &str) -> Option<String> {
 }
 
 // ── SessionSource 实现 ──
+
+#[derive(serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct HistoryRow {
+    project_key: String,
+    session: SessionMeta,
+}
+#[derive(serde::Serialize)]
+pub struct HistoryPage {
+    total: usize,
+    sessions: Vec<HistoryRow>,
+}
+
+fn history_page(
+    conversations: Vec<(String, PathBuf, bool)>,
+    ws_map: &HashMap<String, String>,
+    project_key: Option<&str>,
+    offset: usize,
+    limit: usize,
+) -> HistoryPage {
+    let home_str = home().to_string_lossy().into_owned();
+    let mut matched: Vec<_> = Vec::new();
+
+    for (conv_id, transcript_path, from_ide) in conversations {
+        let mut workspace = ws_map
+            .get(&conv_id)
+            .cloned()
+            .or_else(|| infer_workspace_from_transcript(&preferred_transcript(&transcript_path)))
+            .unwrap_or_else(|| "outside-of-project".to_string());
+        if workspace == home_str {
+            workspace = "outside-of-project".to_string();
+        }
+        if project_key.is_none_or(|key| workspace == key) {
+            let mt = mtime_millis(&preferred_transcript(&transcript_path));
+            matched.push((conv_id, transcript_path, mt, from_ide, workspace));
+        }
+    }
+    matched.sort_by(|a, b| b.2.cmp(&a.2).then_with(|| a.0.cmp(&b.0)));
+    let total = matched.len();
+
+    let sessions: Vec<HistoryRow> = matched
+        .iter()
+        .skip(offset)
+        .take(limit)
+        .map(|(conv_id, tp, _, from_ide, workspace)| {
+            let read_path = preferred_transcript(tp);
+            let title = extract_title(&read_path);
+            let message_count = count_user_messages(&read_path);
+            let mt = mtime_millis(&read_path);
+            let size = fs::metadata(&read_path).map(|m| m.len()).unwrap_or(0);
+            let cwd = if *from_ide {
+                Some("ide://antigravity-chat".to_string())
+            } else if workspace == "outside-of-project" {
+                Some(home().to_string_lossy().to_string())
+            } else {
+                Some(workspace.clone())
+            };
+            HistoryRow {
+                project_key: workspace.clone(),
+                session: SessionMeta {
+                    id: conv_id.clone(),
+                    file_name: tp
+                        .file_name()
+                        .unwrap_or_default()
+                        .to_string_lossy()
+                        .to_string(),
+                    path: tp.to_string_lossy().to_string(),
+                    title,
+                    cwd,
+                    created: None,
+                    modified: mt,
+                    size,
+                    message_count,
+                    pi_branch_count: None,
+                    pi_entry_count: None,
+                    codex_app_list_rank: None,
+                    codex_app_list_scanned: 0,
+                    codex_app_first_page_size: 0,
+                    codex_app_first_page_position: 0,
+                    codex_internal: false,
+                    codex_archived: false,
+                },
+            }
+        })
+        .collect();
+
+    HistoryPage { total, sessions }
+}
+
+// The transcript and generation ledger may live on opposite sides of an IDE/CLI UUID.
+fn stats_db_for(path:&Path)->Option<PathBuf> {
+    if path.extension().is_some_and(|s|s=="db") {return Some(path.to_owned());}
+    let conversation=path.parent()?.parent()?.parent()?;
+    let id=conversation.file_name()?.to_str()?;
+    if !is_uuid_dir(id) {return None}
+    let profile=conversation.parent()?.parent()?;
+    let sibling=match profile.file_name()?.to_str()? {
+        "antigravity-cli"=>Some("antigravity"),"antigravity"=>Some("antigravity-cli"),_=>None,
+    };
+    let own=profile.join("conversations").join(format!("{id}.db"));
+    if own.is_file(){return Some(own);}
+    let other=profile.parent()?.join(sibling?).join("conversations").join(format!("{id}.db"));
+    other.is_file().then_some(other)
+}
+
+pub(crate) fn stats_session_at(root:&Path,path:&Path)->Option<SessionMeta> {
+    let canonical=fs::canonicalize(path).ok()?;
+    let root_path=fs::canonicalize(root).ok()?;
+    let relative=canonical.strip_prefix(&root_path).ok()?;
+    let parts:Vec<_>=relative.iter().filter_map(|s|s.to_str()).collect();
+    let id=match parts.as_slice() {
+        ["conversations",name] => name.strip_suffix(".db")?,
+        ["brain",id,".system_generated","logs","transcript.jsonl"|"transcript_full.jsonl"] => *id,
+        _=>return None,
+    };
+    if !is_uuid_dir(id){return None;}
+    let file=path.to_string_lossy().into_owned();
+    let is_db=parts[0]=="conversations";
+    let key=if is_db {None} else {infer_workspace_from_transcript(&preferred_transcript(path))};
+    Some(SessionMeta{id:id.to_string(),path:file,title:if is_db{id.to_string()}else{extract_title(&preferred_transcript(path))},
+        cwd:Some(key.unwrap_or_else(||"outside-of-project".to_string())),modified:mtime_millis(path),..Default::default()})
+}
+pub(crate) fn stats_session(path:&str)->Result<SessionMeta,String> {
+    [ide_data_dir(),cli_data_dir()].iter().find_map(|root|stats_session_at(root,Path::new(path))).ok_or_else(||"No Antigravity session at this path".into())
+}
+
+pub(crate) fn stats_inventory()->Result<Vec<SessionMeta>,String> {
+    let mut rows:Vec<_>=agy_history_page(0,usize::MAX).sessions.into_iter().map(|r| {
+        let mut s=r.session;s.cwd=Some(r.project_key);s
+    }).collect();
+    let dbdir=ide_data_dir().join("conversations");
+    let mut ids=std::collections::HashSet::new();
+    for s in &mut rows {
+        ids.insert(s.id.clone());
+        if let Some(db)=stats_db_for(Path::new(&s.path)) {
+            s.modified=s.modified.max(mtime_millis(&db)).max(mtime_millis(&db.with_extension("db-wal")));
+        }
+    }
+    if let Ok(files)=fs::read_dir(&dbdir) {
+        for entry in files.flatten() {
+            let p=entry.path();
+            let Some(id)=p.file_stem().and_then(|n|n.to_str()) else {continue};
+            if p.extension().is_none_or(|e|e!="db") || !is_uuid_dir(id) || !ids.insert(id.to_owned()) { continue; }
+            rows.push(SessionMeta {id:id.to_owned(),path:p.to_string_lossy().into_owned(),title:id.to_owned(),
+                cwd:Some("outside-of-project".into()),modified:mtime_millis(&p).max(mtime_millis(&p.with_extension("db-wal"))),..Default::default()});
+        }
+    }
+    Ok(rows)
+}
+
+#[tauri::command(async)]
+pub fn agy_history_page(offset: usize, limit: usize) -> HistoryPage {
+    history_page(
+        all_conversations(),
+        &load_workspace_map(),
+        None,
+        offset,
+        limit,
+    )
+}
 
 impl SessionSource for AgySource {
     fn name(&self) -> &'static str {
@@ -946,73 +1099,17 @@ impl SessionSource for AgySource {
         _include_codex_internal: bool,
         _include_codex_archived: bool,
     ) -> Result<SessionPage, String> {
-        let ws_map = load_workspace_map();
-        let home_str = home().to_string_lossy().to_string();
-        let mut matched: Vec<(String, PathBuf, u64, bool)> = Vec::new();
-
-        for (conv_id, transcript_path, from_ide) in all_conversations() {
-            let mut workspace = ws_map
-                .get(&conv_id)
-                .cloned()
-                .or_else(|| {
-                    infer_workspace_from_transcript(&preferred_transcript(&transcript_path))
-                })
-                .unwrap_or_else(|| "outside-of-project".to_string());
-            if workspace == home_str {
-                workspace = "outside-of-project".to_string();
-            }
-            if workspace == project_key {
-                let mt = mtime_millis(&preferred_transcript(&transcript_path));
-                matched.push((conv_id, transcript_path, mt, from_ide));
-            }
-        }
-        matched.sort_by_key(|m| std::cmp::Reverse(m.2));
-        let total = matched.len();
-
-        let sessions: Vec<SessionMeta> = matched
-            .iter()
-            .skip(offset)
-            .take(limit)
-            .map(|(conv_id, tp, _, from_ide)| {
-                let read_path = preferred_transcript(tp);
-                let title = extract_title(&read_path);
-                let message_count = count_user_messages(&read_path);
-                let mt = mtime_millis(&read_path);
-                let size = fs::metadata(&read_path).map(|m| m.len()).unwrap_or(0);
-                let cwd = if *from_ide {
-                    Some("ide://antigravity-chat".to_string())
-                } else if project_key == "outside-of-project" {
-                    Some(home().to_string_lossy().to_string())
-                } else {
-                    Some(project_key.to_string())
-                };
-                SessionMeta {
-                    id: conv_id.clone(),
-                    file_name: tp
-                        .file_name()
-                        .unwrap_or_default()
-                        .to_string_lossy()
-                        .to_string(),
-                    path: tp.to_string_lossy().to_string(),
-                    title,
-                    cwd,
-                    created: None,
-                    modified: mt,
-                    size,
-                    message_count,
-                    pi_branch_count: None,
-                    pi_entry_count: None,
-                    codex_app_list_rank: None,
-                    codex_app_list_scanned: 0,
-                    codex_app_first_page_size: 0,
-                    codex_app_first_page_position: 0,
-                    codex_internal: false,
-                    codex_archived: false,
-                }
-            })
-            .collect();
-
-        Ok(SessionPage { total, sessions })
+        let page = history_page(
+            all_conversations(),
+            &load_workspace_map(),
+            Some(project_key),
+            offset,
+            limit,
+        );
+        Ok(SessionPage {
+            total: page.total,
+            sessions: page.sessions.into_iter().map(|row| row.session).collect(),
+        })
     }
 
     fn read_session(&self, path: &str) -> Result<Vec<Msg>, String> {
@@ -1099,6 +1196,13 @@ impl SessionSource for AgySource {
         if !fp.exists() {
             return Err(format!("File not found: {path}"));
         }
+        if let Some(db)=stats_db_for(fp) {
+            match meter::database_turns(&db) {
+                Ok(turns) if !turns.is_empty() || fp==db.as_path()=>return Ok(turns),
+                Err(e) if fp==db.as_path()=>return Err(e),
+                _=>{} // An old or damaged sidecar must not hide a usable transcript.
+            }
+        }
         Ok(read_turns(fp))
     }
 }
@@ -1110,9 +1214,9 @@ mod tests {
     use super::*;
     use crate::util::parse_hunk_header;
 
-    struct StorageFixture(PathBuf);
+    pub(super) struct StorageFixture(pub(super) PathBuf);
     impl StorageFixture {
-        fn new() -> Self {
+        pub(super) fn new() -> Self {
             let root =
                 std::env::temp_dir().join(format!("ccsv-agy-storage-{}", uuid::Uuid::new_v4()));
             fs::create_dir_all(&root).unwrap();
@@ -1170,6 +1274,90 @@ mod tests {
     }
 
     #[test]
+    fn empty_model_placeholder_is_neither_a_reply_nor_an_answered_session() {
+        let f = StorageFixture::new();
+        let path = f
+            .logs("ide", "aaaaaaaa-0000-0000-0000-000000000003")
+            .join("transcript.jsonl");
+        let rows = [
+            serde_json::json!({"type":"USER_INPUT","source":"USER_EXPLICIT","content":"Where are the notes?"}),
+            serde_json::json!({"type":"PLANNER_RESPONSE","source":"MODEL","content":" ","thinking":"","tool_calls":[]}),
+        ];
+        fs::write(&path, rows.map(|r| r.to_string()).join("\n")).unwrap();
+        let turns = read_turns(&path);
+        assert!(turns.iter().all(|t| t.calls.is_empty()));
+        let msgs = AgySource.read_session(path.to_str().unwrap()).unwrap();
+        assert_eq!(msgs.len(), 1);
+        assert_eq!(msgs[0].role, "user");
+        let mut agg = crate::stats::aggregate::Aggregator::new();
+        agg.feed_session(&crate::stats::aggregate::SessionFeed {
+            agent: "agy",
+            project_dir_name: "p",
+            project_display: "p",
+            session_id: "id",
+            path: path.to_str().unwrap(),
+            title: "Notes",
+            last_modified: 0,
+            message_count: 1,
+            turns: &turns,
+        });
+        let stats = agg.snapshot("agy");
+        assert_eq!((stats.session_count, stats.call_count), (0, 0));
+    }
+
+    #[test]
+    fn ide_history_index_opens_the_selected_body_without_cli() {
+        let f = StorageFixture::new();
+        let id = "aaaaaaaa-0000-0000-0000-000000000001";
+        let logs = f.logs("ide", id);
+        let path = logs.join("transcript_full.jsonl");
+        f.write(&path, "Review the archived notes");
+        let raw = fs::read(&path).unwrap();
+        let sources = [(f.0.join("absent-cli"), false), (f.0.join("ide"), true)];
+        let page = history_page(conversations_in(&sources), &HashMap::new(), None, 0, 12);
+        assert_eq!(page.total, 1);
+        let row = &page.sessions[0];
+        assert_eq!(row.project_key, "outside-of-project");
+        assert_eq!(row.session.id, id);
+        assert_eq!(row.session.title, "Review the archived notes");
+        let messages = AgySource.read_session(&row.session.path).unwrap();
+        let roles: Vec<_> = messages.iter().map(|m| m.role.as_str()).collect();
+        assert_eq!(roles, ["user", "assistant"]);
+        assert!(messages[1]
+            .blocks
+            .iter()
+            .any(|b| b.text.as_deref() == Some("Saved answer")));
+        let turns = AgySource.read_turns(&row.session.path).unwrap();
+        let mut agg = crate::stats::aggregate::Aggregator::new();
+        agg.feed_session(&crate::stats::aggregate::SessionFeed {
+            agent: "agy",
+            project_dir_name: &row.project_key,
+            project_display: &row.project_key,
+            session_id: id,
+            path: &row.session.path,
+            title: &row.session.title,
+            last_modified: 12345,
+            message_count: row.session.message_count,
+            turns: &turns,
+        });
+        let stats = agg.snapshot("agy");
+        assert_eq!(
+            (
+                stats.session_count,
+                stats.call_count,
+                stats.transcript_response_count
+            ),
+            (1, 0, 1)
+        );
+        assert_eq!(stats.top_sessions[0].agent, "agy");
+        assert_eq!(stats.top_sessions[0].session_id, id);
+        assert_eq!(fs::read(path).unwrap(), raw);
+        let empty = history_page(Vec::new(), &HashMap::new(), None, 0, 12);
+        assert_eq!(empty.total, 0);
+        assert!(empty.sessions.is_empty());
+    }
+
+    #[test]
     fn empty_cli_directory_does_not_shadow_valid_ide_history() {
         let fixture = StorageFixture::new();
         let id = "004ad409-1d4f-48fa-8b98-986de3f3c99e";
@@ -1188,6 +1376,17 @@ mod tests {
             .join("cli")
             .join(id)
             .join(".system_generated/logs/transcript_full.jsonl");
+        let rolling = cli.with_file_name("transcript.jsonl");
+        fs::write(&rolling, "").unwrap();
+        fs::write(&cli, "").unwrap();
+        let page = history_page(conversations_in(&sources), &HashMap::new(), None, 0, 12);
+        assert_eq!(page.total, 1);
+        assert_eq!(page.sessions[0].session.title, "from IDE");
+        let body = AgySource
+            .read_session(&page.sessions[0].session.path)
+            .unwrap();
+        assert_eq!(body.len(), 2);
+        assert_eq!(body[1].blocks[0].text.as_deref(), Some("Saved answer"));
         fixture.write(&cli, "from CLI");
         let preferred = conversations_in(&sources);
         assert_eq!(preferred.len(), 1);

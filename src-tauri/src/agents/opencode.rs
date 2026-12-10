@@ -1050,10 +1050,11 @@ fn read_turns_impl(conn: &Connection, sid: &str) -> Result<Vec<Turn>, String> {
                 }
                 let usage = env.get("tokens").map(usage_from_tokens).unwrap_or_default();
                 // cost 直接用库里记录的真实值 —— opencode 可挂任意模型，价目表推不出。
-                let cost_usd = env.get("cost").and_then(Value::as_f64).unwrap_or(0.0);
+                let recorded = env.get("cost").and_then(Value::as_f64);
                 let mode = env.get("mode").and_then(Value::as_str).unwrap_or("");
                 let agent = env.get("agent").and_then(Value::as_str).unwrap_or("");
                 turn.calls.push(CallRecord {
+            at_ms: None,
                     call_count: 1,
                     model: env
                         .get("modelID")
@@ -1062,10 +1063,10 @@ fn read_turns_impl(conn: &Connection, sid: &str) -> Result<Vec<Turn>, String> {
                         .to_string(),
                     message_id: Some(mid),
                     usage,
-                    cost_usd,
-                    pricing_missing: false,
+                    cost_usd: recorded.unwrap_or_default(),
+                    pricing_missing: recorded.is_none(),
                     pricing_estimated: false,
-                    cost_source: crate::stats::types::CostSource::Unknown,
+                    cost_source: if recorded.is_some() { crate::stats::types::CostSource::Recorded } else { crate::stats::types::CostSource::Unpriced },
                     tools,
                     bash_commands,
                     mcp_servers,

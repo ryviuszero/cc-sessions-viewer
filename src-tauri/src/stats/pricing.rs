@@ -3,7 +3,7 @@
 // sst 维护、opencode 同源)：
 //
 //   - 启动期 `init()` 后台线程拉一份，落盘到
-//     `~/Library/Caches/cc-sessions-viewer/model-pricing-v4.json`（24h TTL）。
+//     `~/Library/Caches/cc-sessions-viewer/model-pricing-v6.json`（24h TTL）。
 //   - `lookup()` 只查这一份内存表 —— 没拉到 / 没命中就返回 None（成本按 $0 计）。
 //   - 前端通过 `pricing_status` Tauri 命令读 `status()`，决定显示
 //     正常 / loading / error placeholder。
@@ -161,16 +161,61 @@ pub fn lookup_strict(model: &str) -> Option<ModelCosts> {
 /// = `total × cw + 1h × cw × 0.6`，所以这里 total 加一份 0.6× 的 1h 子集即可。
 const ONE_HOUR_CACHE_WRITE_MULTIPLIER_OVER_5MIN: f64 = 1.6;
 pub fn cost_usd(model: &str, usage: &UsageSummary) -> f64 {
-    let Some(c) = lookup(model).or_else(fallback_costs) else {
-        return 0.0;
-    };
-    calculate_cost(c, usage)
+    cost_usd_if_known(model, usage).unwrap_or(0.0)
+}
+
+/// Preserve the existing Claude fallback, but distinguish an unavailable rate from zero.
+pub fn cost_usd_if_known(model: &str, usage: &UsageSummary) -> Option<f64> {
+    lookup(model).or_else(fallback_costs).map(|costs| calculate_cost(costs, usage))
 }
 
 /// 严格计算成本。`None` 表示价格缺失；`Some(0.0)` 表示价格已知且为免费，调用方
 /// 必须保留这个区别。Grok 统计只使用这个入口，永远不会落入 Claude 均价 fallback。
 pub fn cost_usd_strict(model: &str, usage: &UsageSummary) -> Option<f64> {
     lookup_strict(model).map(|costs| calculate_cost(costs, usage))
+}
+
+/// Billing policy follows Magpie v0.1.6083 (cdb05a7), not an OpenAI API
+/// price for this ID. The substitute is always read from the current catalog.
+pub(crate) fn codex_review_price(usage: &UsageSummary, recorded: Option<f64>, included: bool)
+    -> (Option<f64>, crate::stats::types::CostSource) {
+    let table=REMOTE_PRICING.get().and_then(|t|t.read().ok());
+    review_price_in(table.as_deref(),usage,recorded,included)
+}
+
+fn review_price_in(table: Option<&Catalog>, usage:&UsageSummary, recorded:Option<f64>, included:bool)
+    -> (Option<f64>,crate::stats::types::CostSource) {
+    use crate::stats::types::CostSource;
+    if let Some(usd)=recorded {return (Some(usd),CostSource::Recorded);}
+    if included {return (Some(0.0),CostSource::CodexReviewIncluded);}
+    if let Some(table)=table {
+        for (model,source) in [("codex-auto-review",CostSource::Catalog),("gpt-5.6-luna",CostSource::CodexReviewReference)] {
+            let Some(base)=table.get(model) else {continue};
+            // v5 caches dropped tier metadata: retain other base prices offline, but
+            // never quote this reference as a flat rate until the table refreshes.
+            let Some(tiers)=table.review_tiers.get(model) else {break};
+            let input=usage.input_tokens.saturating_add(usage.cache_read_input_tokens)
+                .saturating_add(usage.cache_creation_input_tokens);
+            let rate=tiers.iter().rev().find(|t|input>t.above).map(|t|&t.costs).unwrap_or(base);
+            return (Some(calculate_cost(*rate,usage)),source);
+        }
+    }
+    (None,CostSource::Unpriced)
+}
+
+/// Antigravity records these two reasoning settings as model IDs. Prefer the raw
+/// catalog row (even a known zero); only then consult the live base-model rate.
+/// Model/effort identities: https://antigravity.google/docs/models/ and
+/// https://antigravity.google/docs/enterprise/. Do not strip arbitrary suffixes.
+pub fn cost_usd_antigravity(model: &str, usage: &UsageSummary) -> Option<f64> {
+    cost_usd_strict(model, usage).or_else(|| {
+        let base = match model {
+            "gemini-4-hydrogen-tiered-high" => "gemini-4-hydrogen",
+            "claude-sonnet-5-5-medium" => "claude-sonnet-5-5",
+            _ => return None,
+        };
+        cost_usd_strict(base, usage)
+    })
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -349,9 +394,8 @@ const MODELS_DEV_URL: &str = "https://models.dev/api.json";
 const CACHE_TTL_SECS: u64 = 24 * 60 * 60;
 // 注意：换源时连文件名一起换（旧 litellm-pricing.json 直接弃用），
 // 避免新解析逻辑去读旧格式缓存。
-// v4 removes the OpenCode model whitelist and inferred cache prices. Refresh once
-// after upgrade even if the old v3 catalog is still within its 24-hour TTL.
-const CACHE_FILE_NAME: &str = "model-pricing-v5.json";
+// v6 retains per-request context tiers for the Codex reviewer. v5 only stored flat rates.
+const CACHE_FILE_NAME: &str = "model-pricing-v6.json";
 
 // Official pay-as-you-go catalogs, not gateways or subscription/token plans.
 // Keep provider-qualified IDs: China/global endpoints and Zen may price the
@@ -362,7 +406,29 @@ const REFERENCE_PROVIDERS: &[&str] = &[
     "volcengine", "tencent-tokenhub", "mistral", "cohere",
 ];
 
-static REMOTE_PRICING: OnceCell<RwLock<HashMap<String, ModelCosts>>> = OnceCell::new();
+#[derive(Clone, Serialize, Deserialize)]
+struct ContextTier {
+    above:u64,
+    costs:ModelCosts,
+}
+
+#[derive(Clone, Default, Serialize, Deserialize)]
+pub(crate) struct Catalog {
+    data:HashMap<String,ModelCosts>,
+    // A present empty list is a confirmed flat row. An absent key means that
+    // the source (e.g. pre-v6 disk cache) cannot attest the context tiers.
+    #[serde(default, skip_serializing_if="HashMap::is_empty")]
+    review_tiers: HashMap<String,Vec<ContextTier>>,
+}
+impl std::ops::Deref for Catalog {
+    type Target=HashMap<String,ModelCosts>;
+    fn deref(&self)->&Self::Target {&self.data}
+}
+impl std::ops::DerefMut for Catalog {
+    fn deref_mut(&mut self)->&mut Self::Target {&mut self.data}
+}
+
+static REMOTE_PRICING: OnceCell<RwLock<Catalog>> = OnceCell::new();
 static IS_FETCHING: AtomicBool = AtomicBool::new(false);
 /// 最近一次拉取失败的描述。Some = 上次拉失败；None = 上次成功 / 还没拉过。
 static LAST_FETCH_ERROR: OnceCell<Mutex<Option<String>>> = OnceCell::new();
@@ -587,7 +653,8 @@ pub fn status() -> PricingStatus {
 #[derive(Serialize, Deserialize)]
 struct CacheFile {
     timestamp_secs: u64,
-    data: HashMap<String, ModelCosts>,
+    #[serde(flatten)]
+    catalog: Catalog,
 }
 
 /// 应用启动时调一次：
@@ -598,7 +665,7 @@ struct CacheFile {
 ///
 /// 永不阻塞、永不 panic。
 pub fn init() {
-    REMOTE_PRICING.get_or_init(|| RwLock::new(HashMap::new()));
+    REMOTE_PRICING.get_or_init(|| RwLock::new(Catalog::default()));
     LAST_FETCH_ERROR.get_or_init(|| Mutex::new(None));
 
     // 清理 LiteLLM 时代的旧缓存文件 —— 换源后文件名已换，旧文件永远不会再被读。
@@ -627,7 +694,7 @@ pub fn init() {
 /// 同步强制刷新（前端 Settings 「立即刷新模型价格」按钮用）。
 /// 成功返回入表条数；失败返回错误字符串。
 pub fn refresh_blocking() -> Result<usize, String> {
-    REMOTE_PRICING.get_or_init(|| RwLock::new(HashMap::new()));
+    REMOTE_PRICING.get_or_init(|| RwLock::new(Catalog::default()));
     LAST_FETCH_ERROR.get_or_init(|| Mutex::new(None));
 
     match fetch_and_store() {
@@ -647,18 +714,19 @@ pub fn refresh_blocking() -> Result<usize, String> {
 /// 清除本地价格缓存和当前内存表，然后在后台重新拉取最新价格。
 /// 用于“恢复默认设置”，避免价格页继续显示重置前的 24h 缓存。
 pub fn clear_cache_and_refresh() {
-    REMOTE_PRICING.get_or_init(|| RwLock::new(HashMap::new()));
+    REMOTE_PRICING.get_or_init(|| RwLock::new(Catalog::default()));
     LAST_FETCH_ERROR.get_or_init(|| Mutex::new(None));
 
     if let Some(path) = cache_path() {
         let _ = std::fs::remove_file(&path);
+        let _ = std::fs::remove_file(path.with_file_name("model-pricing-v5.json"));
         let _ = std::fs::remove_file(path.with_file_name("model-pricing-v4.json"));
         let _ = std::fs::remove_file(path.with_file_name("model-pricing-v3.json"));
         let _ = std::fs::remove_file(path.with_file_name("models-dev-pricing-v2.json"));
         let _ = std::fs::remove_file(path.with_file_name("models-dev-pricing.json"));
         let _ = std::fs::remove_file(path.with_file_name("litellm-pricing.json"));
     }
-    write_table(HashMap::new());
+    write_table(Catalog::default());
     set_last_error(None);
 
     std::thread::spawn(run_fetch);
@@ -680,7 +748,7 @@ fn run_fetch() {
     IS_FETCHING.store(false, Ordering::SeqCst);
 }
 
-fn write_table(table: HashMap<String, ModelCosts>) {
+fn write_table(table: Catalog) {
     if let Some(cell) = REMOTE_PRICING.get() {
         if let Ok(mut w) = cell.write() {
             *w = table;
@@ -696,7 +764,7 @@ fn set_last_error(err: Option<String>) {
     }
 }
 
-/// 磁盘缓存路径：`<cache_dir>/cc-sessions-viewer/model-pricing-v4.json`。
+/// 磁盘缓存路径：`<cache_dir>/cc-sessions-viewer/model-pricing-v6.json`。
 /// macOS: `~/Library/Caches/...`；Linux: `~/.cache/...`；Windows: `%LOCALAPPDATA%\...`。
 fn cache_path() -> Option<std::path::PathBuf> {
     let base = dirs::cache_dir()?;
@@ -704,13 +772,14 @@ fn cache_path() -> Option<std::path::PathBuf> {
 }
 
 /// 从磁盘读 cache。返回 `(is_fresh, table)`；过期但能解出的 table 也返回（启动期兜底）。
-fn load_from_cache() -> Option<(bool, HashMap<String, ModelCosts>)> {
+fn load_from_cache() -> Option<(bool, Catalog)> {
     let path = cache_path()?;
     if let Some(cached) = read_cache_file(&path) {
         return Some(cached);
     }
-    // 旧缓存只作为离线启动兜底：强制后台刷新完整目录，成功后只写 v4。
+    // 旧缓存只作为离线启动兜底：强制后台刷新完整目录，成功后只写 v6。
     for old_name in [
+        "model-pricing-v5.json",
         "model-pricing-v4.json",
         "model-pricing-v3.json",
         "models-dev-pricing-v2.json",
@@ -723,19 +792,19 @@ fn load_from_cache() -> Option<(bool, HashMap<String, ModelCosts>)> {
     None
 }
 
-fn read_cache_file(path: &Path) -> Option<(bool, HashMap<String, ModelCosts>)> {
+fn read_cache_file(path: &Path) -> Option<(bool, Catalog)> {
     let raw = std::fs::read_to_string(path).ok()?;
     let parsed: CacheFile = serde_json::from_str(&raw).ok()?;
     let age = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map(|d| d.as_secs().saturating_sub(parsed.timestamp_secs))
         .unwrap_or(u64::MAX);
-    Some((age < CACHE_TTL_SECS, parsed.data))
+    Some((age < CACHE_TTL_SECS, parsed.catalog))
 }
 
 /// 先 GET js-bridge 镜像；任一步失败即 GET models.dev 原站兜底。成功后才写盘，
 /// 因而临时网络问题不会覆盖仍可用的旧缓存。
-fn fetch_and_store() -> Result<HashMap<String, ModelCosts>, String> {
+fn fetch_and_store() -> Result<Catalog, String> {
     let sources = pricing_sources();
     let mut failures = Vec::with_capacity(sources.len());
     for (name, url) in sources {
@@ -773,7 +842,7 @@ fn fetch_source(url: &str) -> Result<String, String> {
     Ok(body)
 }
 
-fn save_to_cache(table: &HashMap<String, ModelCosts>) {
+fn save_to_cache(table: &Catalog) {
     let Some(path) = cache_path() else {
         return;
     };
@@ -786,7 +855,7 @@ fn save_to_cache(table: &HashMap<String, ModelCosts>) {
         .unwrap_or(0);
     let cache = CacheFile {
         timestamp_secs: now,
-        data: table.clone(),
+        catalog: table.clone(),
     };
     if let Ok(serialized) = serde_json::to_string(&cache) {
         let _ = std::fs::write(path, serialized);
@@ -799,7 +868,7 @@ fn save_to_cache(table: &HashMap<String, ModelCosts>) {
 /// OpenCode Zen / Go 直接读取上游完整模型目录和服务价格，不维护模型白名单、
 /// 不把免费变体替换成厂商付费模型，也不为上游缺失的型号编造价格。
 /// 裸 ID 重叠时保留原生厂商价格（Claude / Codex / Grok / AGY 参考价）。
-pub(crate) fn parse_models_dev_json(body: &str) -> Option<HashMap<String, ModelCosts>> {
+pub(crate) fn parse_models_dev_json(body: &str) -> Option<Catalog> {
     const NATIVE_PROVIDERS: &[&str] = &["anthropic", "openai", "xai", "google"];
     // Provider keys are stable routing metadata; model IDs come entirely from
     // the remote catalog. Zen takes precedence when Zen and Go share an ID.
@@ -856,7 +925,44 @@ pub(crate) fn parse_models_dev_json(body: &str) -> Option<HashMap<String, ModelC
     if out.is_empty() {
         return None;
     }
-    Some(out)
+    let mut review_tiers=HashMap::new();
+    for model in ["codex-auto-review","gpt-5.6-luna"] {
+        if !out.contains_key(model) {continue;}
+        // Same precedence as the base row (last native wins, then first Zen/Go).
+        let row=NATIVE_PROVIDERS.iter().rev().chain(OPENCODE_PROVIDERS.iter()).find_map(|p|{
+            let row=&value[*p]["models"][model];
+            parse_models_dev_entry(row).map(|_|row)
+        });
+        if let Some(tiers)=row.and_then(read_context_tiers) {review_tiers.insert(model.to_string(),tiers);}
+    }
+    Some(Catalog{data:out,review_tiers})
+}
+
+// models.dev's size is an exclusive threshold on all prompt tokens. Do not
+// substitute the legacy context_over_200k field for the actual published size.
+fn read_context_tiers(row:&serde_json::Value) -> Option<Vec<ContextTier>> {
+    let cost=&row["cost"];
+    let Some(tiers)=cost.get("tiers") else {
+        return cost.get("context_over_200k").is_none().then(Vec::new);
+    };
+    let base=parse_models_dev_entry(row)?;
+    let mut result=Vec::new();
+    for tier in tiers.as_array()? {
+        if tier["tier"]["type"]!="context" {continue;}
+        let Some(above)=tier["tier"]["size"].as_u64().filter(|v|*v>0) else {continue};
+        // In models.dev a tier overrides only specified components; an explicit 0
+        // remains zero. Partial tiers do not erase the base cache or output price.
+        let rate=|key:&str,fallback:f64| match tier.get(key) {
+            None=>Some(fallback),
+            Some(v)=>v.as_f64().filter(|n|n.is_finite() && *n>=0.0).map(|n|n/1e6),
+        };
+        let costs=ModelCosts{input:rate("input",base.input)?,output:rate("output",base.output)?,
+            cache_read:rate("cache_read",base.cache_read)?,cache_write:rate("cache_write",base.cache_write)?,..base};
+        result.push(ContextTier{above,costs});
+    }
+    result.sort_by_key(|t|t.above);
+    if result.windows(2).any(|t|t[0].above==t[1].above) {return None;}
+    Some(result)
 }
 
 fn parse_models_dev_entry(v: &serde_json::Value) -> Option<ModelCosts> {
@@ -988,7 +1094,7 @@ pub fn seed_test_prices() {
     use std::sync::Once;
     static INIT: Once = Once::new();
     INIT.call_once(|| {
-        let cell = REMOTE_PRICING.get_or_init(|| RwLock::new(HashMap::new()));
+        let cell = REMOTE_PRICING.get_or_init(|| RwLock::new(Catalog::default()));
         let mut w = cell.write().unwrap();
         for (name, c) in TEST_DEFAULT_PRICES {
             w.entry((*name).to_string()).or_insert(*c);
@@ -1062,7 +1168,7 @@ mod tests {
     /// 各自专属的 model key 避免互相串扰；恢复语义保证即便和 seed_test_prices
     /// 共享了 key（如 claude-opus-4-7），清理也不会把别的测试正在用的条目删掉。
     fn with_remote<F: FnOnce()>(rows: &[(&str, ModelCosts)], f: F) {
-        let cell = REMOTE_PRICING.get_or_init(|| RwLock::new(HashMap::new()));
+        let cell = REMOTE_PRICING.get_or_init(|| RwLock::new(Catalog::default()));
         let saved: Vec<(String, Option<ModelCosts>)>;
         {
             let mut w = cell.write().unwrap();
@@ -1161,6 +1267,67 @@ mod tests {
                 None,
                 "custom endpoints must not inherit official xAI pricing"
             );
+        });
+    }
+
+    #[test]
+    fn review_policy_exact_tier_and_cache_migration() {
+        use crate::stats::types::CostSource::*;
+        use serde_json::json;
+        let mut data=json!({"openai":{"models":{"gpt-5.6-luna":{"cost":{"input":0.2,"output":1.2,"cache_read":0.02,
+          "cache_write":0.25,"tiers":[{"tier":{"type":"context","size":272000},"input":0.4,"output":1.8,"cache_read":0.04,"cache_write":0.5}]}}}}});
+        let t=parse_models_dev_json(&data.to_string()).unwrap();
+        let dollars=|table:&super::Catalog,usage:UsageSummary,src|{
+            let (value,source)=review_price_in(Some(table),&usage,None,false);
+            assert_eq!(source,src);value.unwrap()
+        };
+        assert!((dollars(&t,u(300000,0,0,0),CodexReviewReference)-0.12).abs()<1e-10);
+        let x=UsageSummary{input_tokens:200000,cache_read_input_tokens:72000,output_tokens:1000,..Default::default()};
+        assert!((dollars(&t,x.clone(),CodexReviewReference)-0.04264).abs()<1e-10);
+        let y=UsageSummary{cache_creation_input_tokens:1,..x.clone()};
+        assert!((dollars(&t,y,CodexReviewReference)-0.0846805).abs()<1e-10);
+        assert_eq!(review_price_in(None,&x,Some(0.0),false),(Some(0.0),Recorded));
+        assert_eq!(review_price_in(None,&x,Some(1.25),true),(Some(1.25),Recorded));
+        assert_eq!(review_price_in(None,&x,None,true),(Some(0.0),CodexReviewIncluded));
+        assert_eq!(review_price_in(None,&x,None,false),(None,Unpriced));
+        let mut partial=data.clone();
+        partial["openai"]["models"]["gpt-5.6-luna"]["cost"]["tiers"]=json!([{"tier":{"type":"context","size":10},"input":0.4,"cache_write":0}]);
+        let t3=parse_models_dev_json(&partial.to_string()).unwrap();
+        let u3=UsageSummary{input_tokens:4,cache_read_input_tokens:8,cache_creation_input_tokens:2,output_tokens:3,..Default::default()};
+        assert!((dollars(&t3,u3,CodexReviewReference)-0.00000536).abs()<1e-12);
+        data["openai"]["models"]["codex-auto-review"]=json!({"cost":{"input":3,"output":7}});
+        let t2=parse_models_dev_json(&data.to_string()).unwrap();
+        assert!((dollars(&t2,u(1_000_000,0,0,0),Catalog)-3.0).abs()<1e-10);
+        assert_eq!(review_price_in(Some(&t2),&x,None,true),(Some(0.0),CodexReviewIncluded));
+        let encoded=serde_json::to_value(CacheFile{timestamp_secs:1,catalog:t.clone()}).unwrap();
+        let fresh:CacheFile=serde_json::from_value(encoded.clone()).unwrap();
+        assert!((dollars(&fresh.catalog,u(300000,0,0,0),CodexReviewReference)-0.12).abs()<1e-10);
+        let mut old=encoded;old.as_object_mut().unwrap().remove("review_tiers");
+        let old:CacheFile=serde_json::from_value(old).unwrap();
+        assert!(old.catalog.contains_key("gpt-5.6-luna"));
+        assert_eq!(review_price_in(Some(&old.catalog),&x,None,false),(None,Unpriced));
+    }
+
+    #[test]
+    fn antigravity_effort_prices_follow_the_live_catalog_and_prefer_exact_rows() {
+        let usage = u(1_000_000, 0, 0, 0);
+        for rate in [7.0, 11.0] {
+            let price = ModelCosts { input: rate / 1e6, ..opus_4_7_costs() };
+            with_remote(&[("gemini-4-hydrogen", price), ("claude-sonnet-5-5", price)], || {
+                for raw in ["gemini-4-hydrogen-tiered-high", "claude-sonnet-5-5-medium"] {
+                    assert_eq!(cost_usd_antigravity(raw, &usage), Some(rate));
+                    assert_eq!(cost_usd_strict(raw, &usage), None, "other providers stay isolated");
+                }
+                assert_eq!(cost_usd_antigravity("gemini-4-hydrogen-tiered-experimental", &usage), None);
+                assert_eq!(cost_usd_antigravity("custom/claude-sonnet-5-5-medium", &usage), None);
+            });
+        }
+        let base = opus_4_7_costs();
+        let exact = ModelCosts { input: 0.0, ..base };
+        with_remote(&[("gemini-4-hydrogen", base), ("gemini-4-hydrogen-tiered-high", exact),
+                      ("claude-sonnet-5-5", base), ("claude-sonnet-5-5-medium", exact)], || {
+            assert_eq!(cost_usd_antigravity("gemini-4-hydrogen-tiered-high", &usage), Some(0.0));
+            assert_eq!(cost_usd_antigravity("claude-sonnet-5-5-medium", &usage), Some(0.0));
         });
     }
 

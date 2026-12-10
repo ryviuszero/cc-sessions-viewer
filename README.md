@@ -11,11 +11,13 @@
 
 **English** · [中文](README.zh-CN.md) · [日本語](README.ja.md) · [**Documentation**](https://sessions-viewer.js-bridge.com) · [CHANGELOG](CHANGELOG.md)
 
-<p align="center">A native desktop browser for <strong>Claude Code</strong>, <strong>Codex</strong>, <strong>Grok Build</strong>, <strong>Kimi Code</strong>, <strong>Pi</strong>, <strong>Antigravity CLI</strong>, and <strong>opencode</strong>.<br/>Read, search, and manage local session transcripts from all seven in one place.</p>
+<p align="center">A native desktop browser for <strong>Claude Code</strong>, <strong>Codex</strong>, <strong>Grok Build</strong>, <strong>Kimi Code</strong>, <strong>Pi</strong>, <strong>Antigravity</strong>, and <strong>opencode</strong>.<br/>Read, search, and manage local session transcripts from all seven in one place.</p>
 
 <p align="center">Plus a <strong>tool management</strong> page — round up the skills scattered across your agents (duplicates, dead links, the same one stored three times),<br/>and take over MCP servers, hooks, and instruction files. <a href="https://sessions-viewer.js-bridge.com/tools/"><strong>Guide →</strong></a></p>
 
 </div>
+
+**Antigravity history:** A fresh profile shows **Antigravity → Codex → Pi → Claude**. Click a chat title on the Antigravity home screen to read it, including IDE-only chats without a project or the CLI. Existing agent selections are preserved. To add Antigravity, open **Settings → Agent**, disabling one entry first if four are already enabled.
 
 **Codex sidebar:** The default view follows the desktop app’s pinned items, custom sections, projects and recent chats. Switch to **Activity view** to open a chat directly from the last seven local calendar days; dates are headings, not folders. Priorities use locally recorded unread and in-progress turns. With archived chats enabled, find them under **Archived** in the default view. Browsing leaves Codex history and read state unchanged. [中文说明](README.zh-CN.md)
 
@@ -63,7 +65,7 @@ History processing is local; the whole app is not network-free. Online chat/resu
 
 ### Supported session sources
 
-Claude Code, Codex, Grok Build, Kimi Code, Pi, Antigravity CLI, and opencode. All seven provide history, search, export and terminal resume. In-app chat is available only for Claude Code and Codex. Usage statistics depend on recorded fields; the supported Antigravity transcript has none.
+Claude Code, Codex, Grok Build, Kimi Code, Pi, Antigravity CLI, and opencode. All seven provide history, search, export and terminal resume. In-app chat is available only for Claude Code and Codex. Antigravity reads recorded usage from local generation databases. Chats with only a transcript show visible replies separately, without inventing token counts or costs.
 
 Where each one stores its sessions on disk, with commands for reading a transcript by hand, is documented at [sessions-viewer.js-bridge.com/agents/](https://sessions-viewer.js-bridge.com/agents/).
 

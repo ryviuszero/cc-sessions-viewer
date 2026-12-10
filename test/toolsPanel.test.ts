@@ -205,14 +205,14 @@ describe('agent 过滤器', () => {
   it('可以多选', () => {
     toggleToolsAgent('claude')
     toggleToolsAgent('codex')
-    expect(activeToolsAgents()).toEqual(['claude', 'codex'])
+    expect(activeToolsAgents()).toEqual(ALL_AGENTS.filter(a => a === 'claude' || a === 'codex'))
   })
 
   it('生效列表按 ALL_AGENTS 的次序，不是点击次序', () => {
     // 角标那一排在每行都要对齐，次序必须稳定。
     toggleToolsAgent('pi')
     toggleToolsAgent('claude')
-    expect(activeToolsAgents()).toEqual(['claude', 'pi'])
+    expect(activeToolsAgents()).toEqual(ALL_AGENTS.filter(a => a === 'claude' || a === 'pi'))
   })
 })
 

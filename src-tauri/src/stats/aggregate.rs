@@ -38,9 +38,13 @@ pub struct Aggregator {
     call_count: u64,
     usage: UsageSummary,
     cost_usd: f64,
+    transcript_response_count: u64,
+    unmetered_call_count: u64,
     unpriced_call_count: u64,
     estimated_call_count: u64,
     recorded_call_count: u64,
+    review_included_count: u64,
+    review_reference_count: u64,
     catalog_call_count: u64,
 
     /// project key = dir_name；display 走 ProjectStats.display_path
@@ -124,6 +128,10 @@ impl Aggregator {
     ///     Top Sessions —— 否则会出现「空会话」浮在排行里。codeburn 同样行为
     ///     （`if (session.apiCalls > 0)`）。
     pub fn feed_session(&mut self, feed: &SessionFeed) {
+        let mut sess_responses = 0;
+        let mut sess_unmetered = 0;
+        let mut sess_unpriced = 0;
+        let mut last_observed = 0;
         let mut sess_call_count: u64 = 0;
         let mut sess_usage = UsageSummary::default();
         let mut sess_cost: f64 = 0.0;
@@ -136,15 +144,12 @@ impl Aggregator {
             } else {
                 feed.last_modified
             };
-            if !self.turn_in_window(ts) {
-                continue; // 整个 turn 在所有维度上都不算 —— cost / calls / tokens / by_X
-            }
-
             let mut turn_calls_kept: u64 = 0;
             let mut turn_cost: f64 = 0.0;
-            let mut turn_usage = UsageSummary::default();
 
             for call in &turn.calls {
+                let at=call.at_ms.unwrap_or(ts);
+                if !self.turn_in_window(at) {continue;}
                 if let Some(id) = &call.message_id {
                     if !self.seen_message_ids.insert(id.clone()) {
                         continue;
@@ -153,7 +158,21 @@ impl Aggregator {
                 // Default 是 1。Grok 显式写入 modelCalls 增量，使 calls 维度按
                 // 真实次数累加；0 专门留给只承载工具信息的非计费合成记录。
                 // token / cost / tools 仍只处理这条汇总 record 一次。
+                last_observed=last_observed.max(at);
+                if call.cost_source==CostSource::TranscriptOnly {
+                    sess_responses+=1;
+                    self.transcript_response_count+=1;
+                    continue;
+                }
                 let call_weight = call.call_count;
+                if call.cost_source==CostSource::Unmetered {sess_unmetered+=call_weight;}
+                if call.pricing_missing {sess_unpriced+=call_weight;}
+                let date=yyyymmdd_local(at);
+                let d=self.daily.entry(date.clone()).or_default();
+                d.date=date;
+                d.call_count+=call_weight;
+                d.tokens+=call.usage.clone().finalize().total;
+                d.cost_usd+=call.cost_usd;
                 self.call_count += call_weight;
                 sess_call_count += call_weight;
                 turn_calls_kept += call_weight;
@@ -166,10 +185,11 @@ impl Aggregator {
                 match call.cost_source {
                     CostSource::Recorded => self.recorded_call_count += call_weight,
                     CostSource::Catalog => self.catalog_call_count += call_weight,
+                    CostSource::CodexReviewIncluded => self.review_included_count += call_weight,
+                    CostSource::CodexReviewReference => self.review_reference_count += call_weight,
                     _ => {}
                 }
                 turn_cost += call.cost_usd;
-                turn_usage.add_assign(&call.usage);
                 self.usage.add_assign(&call.usage);
                 sess_usage.add_assign(&call.usage);
                 self.cost_usd += call.cost_usd;
@@ -220,25 +240,16 @@ impl Aggregator {
                 act.call_count += turn_calls_kept;
                 act.cost_usd += turn_cost;
 
-                // 日活槽 —— 按 turn 自己的时间戳分桶（codeburn 同样做法）。`ts` 已经
-                // 在外层算好并通过窗口判定，这里直接复用。
-                let date = yyyymmdd_local(ts);
-                let d = self.daily.entry(date.clone()).or_default();
-                if d.date.is_empty() {
-                    d.date = date;
-                }
-                d.call_count += turn_calls_kept;
-                d.tokens += turn_usage.finalize().total;
-                d.cost_usd += turn_cost;
             }
         }
 
         // 整个 session 的所有 call 都是重复 —— 这个 session 实际没有"新"数据，
         // 跳过所有 session-级累加（包括 session_count、项目、日活、Top Sessions）。
-        if sess_call_count == 0 {
+        if sess_call_count == 0 && sess_responses == 0 {
             return;
         }
 
+        self.unmetered_call_count += sess_unmetered;
         self.session_count += 1;
         self.message_count += feed.message_count;
         sess_usage = sess_usage.finalize();
@@ -255,13 +266,16 @@ impl Aggregator {
         proj.session_count += 1;
         proj.message_count += feed.message_count;
         proj.call_count += sess_call_count;
+        proj.unmetered_call_count += sess_unmetered;
+        proj.unpriced_call_count += sess_unpriced;
+        proj.transcript_response_count += sess_responses;
         proj.usage.add_assign(&sess_usage);
         proj.cost_usd += sess_cost;
         proj.last_modified = proj.last_modified.max(feed.last_modified);
 
         // 日活槽（session/message-级）：cost / calls / tokens 已经在上面 per-turn
         // 分桶完了；这里只补上 session-级别的标量（一个 session 算到它最后活跃那天）。
-        let date = yyyymmdd_local(feed.last_modified);
+        let date = yyyymmdd_local(if matches!(feed.agent, "codex" | "agy") {last_observed} else {feed.last_modified});
         let d = self.daily.entry(date.clone()).or_default();
         if d.date.is_empty() {
             d.date = date;
@@ -279,6 +293,9 @@ impl Aggregator {
             agent: feed.agent.to_string(),
             session_id: feed.session_id.to_string(),
             path: feed.path.to_string(),
+            unpriced_call_count:sess_unpriced,
+            unmetered_call_count:sess_unmetered,
+            transcript_response_count:sess_responses,
             project_display: feed.project_display.to_string(),
             title,
             last_modified: feed.last_modified,
@@ -360,9 +377,15 @@ impl Aggregator {
             days_active: daily.len(),
             usage: total_usage,
             cost_usd: self.cost_usd,
+            unmetered_call_count: self.unmetered_call_count,
+            transcript_response_count:self.transcript_response_count,
+            source_directory:None,
+            unreadable_sources:0,
             unpriced_call_count: self.unpriced_call_count,
             estimated_call_count: self.estimated_call_count,
             recorded_call_count: self.recorded_call_count,
+            review_included_count: self.review_included_count,
+            review_reference_count: self.review_reference_count,
             catalog_call_count: self.catalog_call_count,
             cache_hit_rate: cache_hit_rate(&total_usage),
             projects,
@@ -430,6 +453,38 @@ mod tests {
             last_modified,
             message_count: turns.len() * 2,
             turns,
+        }
+    }
+
+    #[test]
+    fn mixed_overview_keeps_project_metering_separate() {
+        let mut turns = [Turn {
+            calls: vec![CallRecord::default()],
+            ..Default::default()
+        }];
+        let mut agg = Aggregator::new();
+        for (agent, project) in [
+            ("agy", "only-agy"),
+            ("agy", "shared"),
+            ("codex", "shared"),
+            ("codex", "known-zero"),
+        ] {
+            turns[0].calls[0].cost_source=if agent=="agy"{CostSource::Unmetered}else{CostSource::Recorded};
+            agg.feed_session(&SessionFeed {
+                agent,
+                project_dir_name: project,
+                ..feed(&turns, 1)
+            });
+        }
+        let s = agg.snapshot("all");
+        assert_eq!((s.call_count, s.unmetered_call_count), (4, 2));
+        for (dir, expected) in [
+            ("only-agy", (1, 1)),
+            ("shared", (2, 1)),
+            ("known-zero", (1, 0)),
+        ] {
+            let p = s.projects.iter().find(|p| p.dir_name == dir).unwrap();
+            assert_eq!((p.call_count, p.unmetered_call_count), expected);
         }
     }
 

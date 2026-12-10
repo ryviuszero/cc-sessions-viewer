@@ -18,6 +18,10 @@ pub enum CostSource {
     Catalog,
     Estimated,
     Unpriced,
+    Unmetered,
+    TranscriptOnly,
+    CodexReviewIncluded,
+    CodexReviewReference,
     #[default]
     Unknown,
 }
@@ -30,6 +34,7 @@ pub struct CallRecord {
     /// `turn_completed` 是累计汇总，需显式填入 `modelCalls` 的增量。0 仅用于不代表
     /// 模型调用、只承载工具分析的合成记录。
     pub call_count: u64,
+    pub at_ms: Option<u64>,
     /// 模型名（原始串；pricing::canonical 负责归一）。
     pub model: String,
     /// 上游 API 给的消息 id（Claude 是 `message.id` = "msg_..."）。
@@ -64,6 +69,7 @@ impl Default for CallRecord {
     fn default() -> Self {
         Self {
             call_count: 1,
+            at_ms: None,
             model: String::new(),
             message_id: None,
             usage: UsageSummary::default(),

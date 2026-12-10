@@ -431,6 +431,8 @@ defineExpose({ exitSelect })
           v-for="a in visibleAgents"
           :key="a"
           :class="{ active: agent === a }"
+          :aria-label="agentLabel(a)"
+          :aria-pressed="agent === a"
           v-tooltip="switcherIconsOnly ? agentLabel(a) : ''"
           @click="emit('switch-agent', a)"
         >

@@ -81,7 +81,8 @@ describe('WelcomeView', () => {
 
   it('marks the active agent button', () => {
     const buttons = factory().findAll('.welcome-agent')
-    expect(buttons[0].classes()).toContain('active')
+    expect(buttons.map(b => b.attributes('aria-label'))).toEqual(['Antigravity','Codex','Pi','Claude'])
+    expect(buttons[3].classes()).toContain('active')
     expect(buttons[1].classes()).not.toContain('active')
   })
 

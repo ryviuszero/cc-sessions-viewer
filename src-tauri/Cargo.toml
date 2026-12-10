@@ -70,6 +70,7 @@ sha2 = "0.10"
 # Grok hooks live in config.toml. Preserve unrelated comments, formatting and
 # secret-bearing fields while editing only this app's managed hook entries.
 toml_edit = "0.20"
+prost = "0.14"
 
 [features]
 default = []

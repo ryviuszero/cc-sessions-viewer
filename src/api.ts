@@ -98,6 +98,10 @@ export interface CodexSidebarIndex {
   projects: Record<string, { name: string; rootPaths: string[] }>
   rows: CodexSidebarRow[]
 }
+export interface AgyHistoryRow { projectKey:string; session:SessionMeta }
+export const agyHistoryPage = (offset:number,limit:number) =>
+  invoke<{ total:number; sessions:AgyHistoryRow[] }>('agy_history_page',{offset,limit})
+
 export const codexSidebarIndex = (includeCodexInternal: boolean, includeCodexArchived: boolean) =>
   invoke<CodexSidebarIndex>('codex_sidebar_index', { includeCodexInternal, includeCodexArchived })
 export const codexSidebarSession = (id: string, includeCodexInternal: boolean, includeCodexArchived: boolean) =>

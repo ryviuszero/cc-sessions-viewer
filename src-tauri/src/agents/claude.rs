@@ -2585,20 +2585,17 @@ fn read_turns(fp: &Path) -> Vec<Turn> {
                 tools.push(name);
             }
         }
-        let cost = if usage.total == 0 {
-            0.0
-        } else {
-            pricing::cost_usd(&model, &usage)
-        };
+        let cost = pricing::cost_usd_if_known(&model, &usage);
         let call = CallRecord {
+            at_ms: None,
             call_count: 1,
             model,
             message_id,
             usage,
-            cost_usd: cost,
-            pricing_missing: false,
+            cost_usd: cost.unwrap_or_default(),
+            pricing_missing: cost.is_none(),
             pricing_estimated: false,
-            cost_source: crate::stats::types::CostSource::Unknown,
+            cost_source: if cost.is_some() { crate::stats::types::CostSource::Catalog } else { crate::stats::types::CostSource::Unpriced },
             tools,
             bash_commands,
             mcp_servers,
@@ -2684,11 +2681,10 @@ fn read_turns(fp: &Path) -> Vec<Turn> {
                     call.usage.cache_creation_input_tokens = cr - max_cr;
                     call.usage.cache_read_input_tokens = max_cr;
                     call.usage = call.usage.finalize();
-                    call.cost_usd = if call.usage.total == 0 {
-                        0.0
-                    } else {
-                        pricing::cost_usd(&call.model, &call.usage)
-                    };
+                    let cost = pricing::cost_usd_if_known(&call.model, &call.usage);
+                    call.cost_usd = cost.unwrap_or_default();
+                    call.pricing_missing = cost.is_none();
+                    call.cost_source = if cost.is_some() { crate::stats::types::CostSource::Catalog } else { crate::stats::types::CostSource::Unpriced };
                     max_cr = cr;
                 }
             }

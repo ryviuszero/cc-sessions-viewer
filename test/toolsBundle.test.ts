@@ -650,7 +650,7 @@ describe('suggestedAgents', () => {
       skills: [{ name: 's', remote: null, agents: ['pi', 'cursor'] }],
     })
     // 次序跟着 ALL_AGENTS 走，不跟着包里出现的先后 —— 界面上那一排是固定次序的。
-    expect(suggestedAgents(b)).toEqual(['claude', 'codex', 'pi'])
+    expect(suggestedAgents(b)).toEqual(['codex', 'pi', 'claude'])
   })
 
   it('一家都没提到就是空的', () => {

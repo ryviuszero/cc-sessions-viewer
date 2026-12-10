@@ -82,6 +82,31 @@ pub fn start(app: AppHandle, scope: String, range: String, request_id: u64) {
     });
 }
 
+const OVERVIEW_AGENTS: [&str; 7] = [
+    "agy", "codex", "pi", "grok", "kimicode", "opencode", "claude",
+];
+
+fn overview_agents(scope: &str) -> Result<Vec<&'static str>, String> {
+    let lookup = |name: &str| OVERVIEW_AGENTS.iter().copied().find(|&a| a == name);
+    if scope == "all" {
+        return Ok(OVERVIEW_AGENTS.to_vec());
+    }
+    if let Some(list) = scope.strip_prefix("all:") {
+        return Ok(list.split(',').filter_map(lookup).collect());
+    }
+    lookup(scope)
+        .map(|a| vec![a])
+        .ok_or_else(|| format!("unknown stats scope: {scope}"))
+}
+
+#[cfg(test)]
+#[test]
+fn overview_includes_antigravity_in_enabled_and_unfiltered_scopes() {
+    assert_eq!(overview_agents("agy").unwrap(), ["agy"]);
+    assert_eq!(overview_agents("all:agy,pi").unwrap(), ["agy", "pi"]);
+    assert_eq!(overview_agents("all").unwrap(), OVERVIEW_AGENTS);
+}
+
 /// 单次扫描：把所有匹配 scope/range 的 (project, session, turns) 喂进 Aggregator。
 /// 进度节奏：每 16 个文件 或 每 250 ms emit 一次 partial。
 fn run_worker(
@@ -90,38 +115,10 @@ fn run_worker(
     range: &str,
     request_id: u64,
 ) -> Result<crate::types::AgentStats, String> {
-    let agents_to_scan: Vec<&'static str> = match scope {
-        "all" => vec!["claude", "codex", "grok", "opencode", "kimicode", "pi"],
-        "claude" => vec!["claude"],
-        "codex" => vec!["codex"],
-        "grok" => vec!["grok"],
-        "opencode" => vec!["opencode"],
-        "kimicode" => vec!["kimicode"],
-        "pi" => vec!["pi"],
-        other => {
-            // session 模式：scope = "session:<agent>:<path>"
-            if let Some(rest) = other.strip_prefix("session:") {
-                return run_session_scope(app, rest, request_id);
-            }
-            // 受「agent 显隐设置」控制的全部口径：scope = "all:claude,codex"
-            // —— 只聚合启用的 agent（隐藏的不计入 All agents 统计）。
-            if let Some(list) = other.strip_prefix("all:") {
-                list.split(',')
-                    .filter_map(|name| match name {
-                        "claude" => Some("claude"),
-                        "codex" => Some("codex"),
-                        "grok" => Some("grok"),
-                        "opencode" => Some("opencode"),
-                        "kimicode" => Some("kimicode"),
-                        "pi" => Some("pi"),
-                        _ => None,
-                    })
-                    .collect()
-            } else {
-                return Err(format!("unknown stats scope: {other}"));
-            }
-        }
-    };
+    if let Some(rest) = scope.strip_prefix("session:") {
+        return run_session_scope(app, rest, request_id);
+    }
+    let agents_to_scan = overview_agents(scope)?;
 
     // 时间窗口（毫秒 unix）。返回 (lo, hi) —— hi 为 None 时 = 无上限。
     let (lo_ms, hi_ms) = parse_range(range)?;
@@ -140,6 +137,16 @@ fn run_worker(
     for agent_name in &agents_to_scan {
         if request_id != STATS_GEN.load(Ordering::SeqCst) {
             return Err("cancelled".into());
+        }
+        if matches!(*agent_name,"codex"|"agy") {
+            let inventory=if *agent_name=="codex" {agents::codex::stats_inventory_in(&agents::codex::stats_root())?} else {agents::agy::stats_inventory()?};
+            for session in inventory {
+                if in_window(session.modified,lo_ms,None) {
+                    let dir=session.cwd.clone().unwrap_or_default();
+                    pending.push(Pending{agent_name,project_dir_name:dir.clone(),project_display:dir,session});
+                }
+            }
+            continue;
         }
         let src = match agents::source(agent_name) {
             Ok(s) => s,
@@ -179,6 +186,7 @@ fn run_worker(
     // 不 read_turns），aggregator 这层再按 turn.timestamp_ms 做终判 —— 没有这一步，
     // 今天被摸过的老 session 会把跨周的历史 turn 全算进 "Today" 总数。
     let mut agg = Aggregator::new_with_range(lo_ms, hi_ms);
+    let mut unreadable_sources = 0;
     emit_progress(app, request_id, 0, total, &agg, scope);
 
     let mut processed: usize = 0;
@@ -198,7 +206,15 @@ fn run_worker(
             }
         };
         // 单个文件坏掉不要整盘挂；空 turns 走聚合器，session_count 仍递增。
-        let turns = src.read_turns(&pp.session.path).unwrap_or_default();
+        let turns = match src.read_turns(&pp.session.path) {
+            Ok(turns) => turns,
+            Err(_) if matches!(pp.agent_name, "agy" | "codex") => {
+                unreadable_sources += 1;
+                processed += 1;
+                continue;
+            }
+            Err(_) => Vec::new(),
+        };
         let feed = SessionFeed {
             agent: pp.agent_name,
             project_dir_name: &pp.project_dir_name,
@@ -218,7 +234,10 @@ fn run_worker(
             last_emit = Instant::now();
         }
     }
-    Ok(agg.snapshot(scope))
+    let mut result=agg.snapshot(scope);
+    result.unreadable_sources = unreadable_sources;
+    if scope=="codex" {result.source_directory=Some(agents::codex::stats_root().to_string_lossy().into_owned());}
+    Ok(result)
 }
 
 /// session-scope：只扫一个文件，多次进度对一个文件意义不大，直接一次性 done。
@@ -232,26 +251,24 @@ fn run_session_scope(
     let agent_name = it.next().ok_or_else(|| "missing agent".to_string())?;
     let path = it.next().ok_or_else(|| "missing path".to_string())?;
     let src = agents::source(agent_name)?;
-    // 反查 session meta —— 用 list_sessions 找到这个 path（昂贵但一次性）
-    // 更高效的做法是 read_turns + scan path 自身的 file_name，但需要先有 project；
-    // 这里追求实现简单。
-    let projects = src.list_projects(false, false).unwrap_or_default();
-    let mut meta: Option<crate::types::SessionMeta> = None;
-    let mut project_display = String::new();
-    let mut project_dir = String::new();
-    'outer: for p in projects {
-        if let Ok(page) = src.list_sessions(&p.dir_name, 0, usize::MAX, false, false) {
-            for s in page.sessions {
-                if s.path == path {
-                    project_display = p.display_path.clone();
-                    project_dir = p.dir_name.clone();
-                    meta = Some(s);
-                    break 'outer;
+    let (meta,project_dir,project_display)=match agent_name {
+        "codex"|"agy"=>{
+            let s=if agent_name=="codex"{agents::codex::stats_session_in(&agents::codex::stats_root(),path)?}
+                else{agents::agy::stats_session(path)?};
+            let dir=s.cwd.clone().unwrap_or_default();(s,dir.clone(),dir)
+        }
+        _=>{
+            let mut found=None;
+            for p in src.list_projects(false,false).unwrap_or_default() {
+                let Ok(page)=src.list_sessions(&p.dir_name,0,usize::MAX,false,false) else { continue };
+                if let Some(s)=page.sessions.into_iter().find(|s|s.path==path){
+                    found=Some((s,p.dir_name,p.display_path));break;
                 }
             }
+            found.ok_or("Session not found")?
         }
-    }
-    let meta = meta.ok_or_else(|| format!("session not found: {path}"))?;
+    };
+    let path=meta.path.as_str();
     let scope_label = format!("session:{agent_name}");
 
     // 同伴文件 = Claude sub-agent JSONL（其它 agent 返回空）。把它们和 parent 一起
@@ -263,7 +280,7 @@ fn run_session_scope(
     let mut agg = Aggregator::new();
     emit_progress(app, request_id, 0, total_steps, &agg, &scope_label);
 
-    let turns = src.read_turns(path).unwrap_or_default();
+    let turns = if matches!(agent_name,"agy"|"codex") { src.read_turns(path)? } else { src.read_turns(path).unwrap_or_default() };
     agg.feed_session(&SessionFeed {
         agent: agent_name,
         project_dir_name: &project_dir,

@@ -38,6 +38,8 @@ pub struct CodexSource;
 
 #[path = "codex_sidebar.rs"]
 pub mod sidebar;
+#[path = "codex_review.rs"]
+mod review;
 #[path = "codex_storage.rs"]
 mod storage;
 #[path = "codex_trash.rs"]
@@ -2716,6 +2718,47 @@ fn session_page_in(
     Ok(SessionPage { total, sessions })
 }
 
+pub(crate) fn stats_session_in(root:&Path,requested:&str)->Result<SessionMeta,String>{
+    let real=if requested.starts_with(storage::VPATH_PREFIX){
+        storage::thread_for_path(root,requested)?.and_then(|r|storage::rollout_path(&r.rollout))
+    } else {storage::rollout_path(Path::new(requested))}.ok_or("No physical Codex usage ledger for this session")?;
+    let canonical=fs::canonicalize(&real).map_err(|e|e.to_string())?;
+    if !["sessions","archived_sessions"].iter().filter_map(|d|fs::canonicalize(root.join(d)).ok()).any(|p|canonical.starts_with(p)){
+        return Err("Codex session is outside the configured history directory".into());
+    }
+    let mt=mtime_millis(&real);let size=fs::metadata(&real).map(|m|m.len()).unwrap_or(0);
+    let meta=meta_cached(&real,mt,size).ok_or("Invalid Codex session metadata")?;
+    let record=storage::thread_for_path(root,requested)?;
+    Ok(SessionMeta{id:meta.id,cwd:Some(meta.cwd),path:real.to_string_lossy().into_owned(),
+        title:record.as_ref().map(|r|r.title.clone()).unwrap_or_default(),modified:record.map(|r|r.updated_ms).unwrap_or(mt),..Default::default()})
+}
+
+pub(crate) fn stats_root() -> PathBuf {storage::codex_home()}
+
+/// Statistics scan both live and archived physical rollouts once, without an
+/// app-list query per project. A display-only projection has no token ledger.
+pub(crate) fn stats_inventory_in(root:&Path)->Result<Vec<SessionMeta>,String> {
+    let mut records:HashMap<_,_>=storage::threads(root)?.into_iter().map(|r|(r.id.clone(),r)).collect();
+    let mut files=Vec::new();collect_jsonl(&root.join("sessions"),&mut files);collect_jsonl(&root.join("archived_sessions"),&mut files);
+    files.sort_by_key(|p|storage::is_compressed(p));
+    let mut seen=HashSet::new();let mut result=Vec::new();
+    for p in files {
+        let stem=p.file_name().and_then(|n|n.to_str()).unwrap_or_default().trim_end_matches(".zst").trim_end_matches(".jsonl");
+        let id=stem.get(stem.len().saturating_sub(36)..).unwrap_or_default();
+        let mt=mtime_millis(&p);
+        if seen.contains(id) {continue;}
+        let (id,cwd,title,modified)=if let Some(r)=records.remove(id) {
+            (r.id,r.cwd,r.title,r.updated_ms.max(if !storage::is_compressed(&p) {mt} else {0}))
+        } else {
+            let Some(meta)=meta_cached(&p,mt,fs::metadata(&p).map(|m|m.len()).unwrap_or(0)) else {continue};
+            (meta.id,meta.cwd,String::new(),mt)
+        };
+        if !seen.insert(id.clone()) {continue;}
+        result.push(SessionMeta{id,path:p.to_string_lossy().into_owned(),cwd:Some(cwd),title,modified,..Default::default()});
+    }
+    Ok(result)
+}
+
 impl SessionSource for CodexSource {
     fn name(&self) -> &'static str {
         "codex"
@@ -2969,7 +3012,7 @@ impl SessionSource for CodexSource {
         if path.starts_with(storage::VPATH_PREFIX) {
             return Ok(Vec::new());
         }
-        Ok(read_turns(Path::new(path)))
+        read_turns(Path::new(path)).map_err(|e| e.to_string())
     }
 
     fn contains_text(&self, path: &str, query: &str) -> bool {
@@ -3158,12 +3201,31 @@ fn last_user_text(fp: &Path) -> Option<String> {
     })
 }
 
-fn read_turns(fp: &Path) -> Vec<Turn> {
-    let file = match storage::open_rollout(fp) {
-        Ok(f) => f,
-        Err(_) => return Vec::new(),
-    };
+fn resolve_cost_turn<'a>(payload:&Value,current:&str,active:review::Context,model:&'a str,
+    prior:&'a HashMap<String,(review::Context,String)>) -> (review::Context,&'a str) {
+    match payload["turn_id"].as_str() {
+        Some(id) if id!=current => prior.get(id).map(|(ctx,m)|(*ctx,m.as_str())).unwrap_or_default(),
+        _=>(active,model),
+    }
+}
 
+fn price_metered_call(call:&mut CallRecord, ctx:review::Context, receipt:review::Receipt, raw:&Value) {
+    if call.model.trim().eq_ignore_ascii_case("codex-auto-review") {
+        let (cost,source)=pricing::codex_review_price(&call.usage,review::recorded_usd(raw).or(receipt.cost),ctx.included(receipt));
+        call.cost_usd=cost.unwrap_or(0.0);
+        call.cost_source=source;
+        call.pricing_missing=cost.is_none();
+        return;
+    }
+    if let Some(cost)=pricing::cost_usd_strict(&call.model,&call.usage) {
+        call.cost_usd=cost;call.cost_source=crate::stats::types::CostSource::Catalog;
+    } else {
+        call.pricing_missing=true;call.cost_source=crate::stats::types::CostSource::Unpriced;
+    }
+}
+
+fn read_turns(fp: &Path) -> std::io::Result<Vec<Turn>> {
+    let file = storage::open_rollout(fp)?;
     let mut turns: Vec<Turn> = Vec::new();
     let mut cur: Option<Turn> = None;
     let mut project_path: String = String::new();
@@ -3182,8 +3244,17 @@ fn read_turns(fp: &Path) -> Vec<Turn> {
     // 用 0 初始化会把它误判为 dup）。
     let mut prev_cum_total: Option<u64> = None;
     let mut prev_usage: Option<CodexUsageFields> = None;
-
-    for line in BufReader::new(file).lines().map_while(Result::ok) {
+    // A newly spawned chat may begin by copying its parent's last usage snapshot.
+    // Keep it as a cumulative baseline, not as a call recorded by this child.
+    let mut child_bootstrap = false;
+    let (record_turns, review_receipts)=review::ledger_index(storage::open_rollout(fp)?)?;
+    let mut session_billing = review::Context::default();
+    let mut turn_billing = session_billing;
+    let mut prior_turns: HashMap<String,(review::Context,String)> = HashMap::new();
+    let mut current_turn_id=String::new();
+    let mut echo:Option<CodexUsageFields>=None;
+    for line in file.lines() {
+        let line = line?;
         if line.trim().is_empty() {
             continue;
         }
@@ -3203,7 +3274,58 @@ fn read_turns(fp: &Path) -> Vec<Turn> {
             .and_then(parse_iso8601_ms)
             .unwrap_or(0);
 
+        if t=="session_meta" && session_id.is_empty() {
+            session_billing=review::Context::session(payload);
+            turn_billing=session_billing;
+            child_bootstrap=payload.get("parent_thread_id").and_then(Value::as_str).is_some_and(|s|!s.is_empty());
+        }
+        if t=="event_msg" && matches!(pt,"task_started"|"user_message") { child_bootstrap=false; }
+        if t=="event_msg" && pt=="thread_settings_applied" && !session_id.is_empty()
+            && payload["thread_id"].as_str()==Some(session_id.as_str()) {
+            let settings=&payload["thread_settings"];
+            if review::Context::has_billing_update(settings) {
+                // A thread-wide change sets future defaults, never the auth of an
+                // already-started turn. Only a named turn may update its snapshot.
+                match payload["turn_id"].as_str().filter(|id|!id.is_empty()) {
+                    None => session_billing=session_billing.overlay(settings),
+                    Some(id) if id==current_turn_id => turn_billing=turn_billing.overlay(settings),
+                    Some(id) => if let Some((ctx,_))=prior_turns.get_mut(id){*ctx=ctx.overlay(settings);},
+                }
+            }
+        }
+        if t=="turn_context" || (t=="event_msg" && pt=="task_started") {
+            let next=payload["turn_id"].as_str().unwrap_or_default();
+            if next!=current_turn_id {
+                if !current_turn_id.is_empty() {prior_turns.insert(current_turn_id.clone(),(turn_billing,model_hint.clone()));}
+                if let Some((ctx,model))=prior_turns.get(next) {turn_billing=*ctx;model_hint=model.clone();}
+                else {turn_billing=session_billing;}
+            }
+            turn_billing=turn_billing.overlay(payload);
+            current_turn_id=payload.get("turn_id").and_then(Value::as_str).unwrap_or_default().to_string();
+            echo=None;
+        }
         match (t, pt) {
+            ("token_usage_record",_) => {
+                let Some(u)=payload.get("usage").filter(|v|v.is_object()) else {continue};
+                echo=Some(codex_usage_fields(u));
+                if payload.get("thread_id").and_then(Value::as_str).is_some_and(|owner|!session_id.is_empty() && owner!=session_id) {continue}
+                child_bootstrap=false;
+                let (billing, fallback_model)=resolve_cost_turn(payload,&current_turn_id,turn_billing,&model_hint,&prior_turns);
+                let raw=codex_usage_fields(u);
+                let written=u.get("cache_write_input_tokens").and_then(Value::as_u64).unwrap_or(0);
+                let usage=UsageSummary {input_tokens:raw.0.saturating_sub(raw.1).saturating_sub(written),
+                    cache_read_input_tokens:raw.1,cache_creation_input_tokens:written,
+                    output_tokens:raw.2.saturating_sub(raw.3),reasoning_output_tokens:raw.3,..Default::default()}.finalize();
+                let mut call=CallRecord {usage,at_ms:u64::try_from(ts_ms).ok().filter(|v|*v>0),
+                    model:payload.get("model").and_then(Value::as_str).unwrap_or(fallback_model).to_string(),
+                    message_id:payload.get("response_id").and_then(Value::as_str).filter(|s|!s.is_empty()).map(|s|format!("codex:{s}")),
+                    tools:std::mem::take(&mut pending_tools),bash_commands:std::mem::take(&mut pending_bash),
+                    mcp_servers:std::mem::take(&mut pending_mcp),has_agent_spawn:std::mem::take(&mut pending_spawn),
+                    ..Default::default()};
+                let receipt=payload["response_id"].as_str().and_then(|id|review_receipts.get(id)).copied().unwrap_or_default();
+                price_metered_call(&mut call,billing.overlay(payload),receipt,payload);
+                push_call(&mut cur,&project_path,&session_id,ts_ms,call);
+            }
             ("session_meta", _) => {
                 if session_id.is_empty() {
                     if let Some(id) = payload.get("id").and_then(|x| x.as_str()) {
@@ -3336,16 +3458,36 @@ fn read_turns(fp: &Path) -> Vec<Turn> {
                 prev_cum_total = Some(cum_total);
 
                 let current_usage = codex_usage_fields(tt);
-                let usage = codex_usage_delta(current_usage, prev_usage.unwrap_or((0, 0, 0, 0, 0)));
-                prev_usage = Some(current_usage);
-
+                let previous=prev_usage.unwrap_or((0,0,0,0,0));
+                prev_usage=Some(current_usage);
+                let last=info.get("last_token_usage").filter(|v|v.is_object());
+                let owner=payload["turn_id"].as_str().unwrap_or(&current_turn_id);
+                if child_bootstrap || record_turns.contains(owner) || owner==current_turn_id && echo.is_some_and(|fields| last.map(codex_usage_fields)==Some(fields)) {echo=None;continue;}
+                // Legacy providers use both conventions. The reported total disambiguates them.
+                // A last-call measurement is authoritative for this timestamp; a first
+                // cumulative snapshot may already include hours of earlier usage.
+                let (end, start) = match last.filter(|v| v["total_tokens"].as_u64().is_some()) {
+                    Some(one) => (codex_usage_fields(one), (0,0,0,0,0)),
+                    None => (current_usage, previous),
+                };
+                let mut usage=codex_usage_delta(end,start);
+                let input=end.0.saturating_sub(start.0);
+                let output=end.2.saturating_sub(start.2);
+                let total=end.4.saturating_sub(start.4);
+                if info.get("last_usage_includes_reasoning").and_then(Value::as_bool)
+                    .unwrap_or(total>0 && total==input.saturating_add(output)) {
+                    usage.output_tokens=usage.output_tokens.saturating_sub(usage.reasoning_output_tokens);
+                    usage=usage.finalize();
+                }
                 if usage.total == 0 {
                     continue;
                 }
 
+                let (billing,model)=resolve_cost_turn(payload,&current_turn_id,turn_billing,&model_hint,&prior_turns);
                 let mut call = CallRecord {
                     call_count: 1,
-                    model: model_hint.clone(),
+                    at_ms:u64::try_from(ts_ms).ok().filter(|v|*v>0),
+                    model: model.to_owned(),
                     message_id: None,
                     usage,
                     cost_usd: 0.0,
@@ -3358,7 +3500,7 @@ fn read_turns(fp: &Path) -> Vec<Turn> {
                     has_plan_mode: false,
                     has_agent_spawn: std::mem::replace(&mut pending_spawn, false),
                 };
-                call.cost_usd = pricing::cost_usd(&call.model, &call.usage);
+                price_metered_call(&mut call,billing.overlay(payload),review::Receipt::from_event(payload),payload);
                 push_call(&mut cur, &project_path, &session_id, ts_ms, call);
             }
             _ => {}
@@ -3367,7 +3509,7 @@ fn read_turns(fp: &Path) -> Vec<Turn> {
     if let Some(t) = cur {
         turns.push(t);
     }
-    turns
+    Ok(turns)
 }
 
 /// 起 / 追加一个 call —— 没有进行中的 user-turn 时起一个空 user_message 的占位。
@@ -3814,6 +3956,80 @@ mod tests {
     }
 
     #[test]
+    fn stats_distinguish_empty_missing_and_interrupted_ledgers() {
+        let tmp=std::env::temp_dir().join(format!("sv-incomplete-{}",std::process::id()));
+        std::fs::create_dir_all(&tmp).unwrap();
+        let raw=tmp.join("empty.jsonl");
+        std::fs::write(&raw,b"").unwrap();
+        assert!(CodexSource.read_turns(raw.to_str().unwrap()).unwrap().is_empty());
+        let missing=tmp.join("missing.jsonl");
+        assert!(CodexSource.read_turns(missing.to_str().unwrap()).is_err());
+        let archive=tmp.join("broken.jsonl.zst");
+        let mut frame=zstd::stream::encode_all(&b"{\"type\":\"session_meta\"}\n"[..],1).unwrap();
+        frame.extend_from_slice(b"broken second frame");
+        std::fs::write(&archive,frame).unwrap();
+        let mut probe=storage::open_rollout(&archive).unwrap().lines();
+        assert!(probe.next().unwrap().is_ok());
+        assert!(probe.next().unwrap().is_err());
+        assert!(CodexSource.read_turns(archive.to_str().unwrap()).is_err());
+        drop(probe);
+        std::fs::remove_dir_all(tmp).unwrap();
+    }
+
+    #[test]
+    fn read_turns_child_baseline_is_not_a_call_and_distinct_responses_survive_equal_usage() {
+        let p = write_temp("codex-child-carried-snapshot.jsonl", &[
+            r#"{"type":"session_meta","payload":{"id":"child","parent_thread_id":"parent"}}"#,
+            r#"{"type":"turn_context","payload":{"turn_id":"parent-turn"}}"#,
+            r#"{"type":"event_msg","payload":{"type":"token_count","info":{"total_token_usage":{"input_tokens":900,"total_tokens":900},"last_token_usage":{"input_tokens":90,"total_tokens":90}}}}"#,
+            r#"{"type":"event_msg","payload":{"type":"task_started","turn_id":"local-old"}}"#,
+            r#"{"type":"event_msg","payload":{"type":"token_count","info":{"total_token_usage":{"input_tokens":930,"total_tokens":930},"last_token_usage":{"input_tokens":20,"total_tokens":20}}}}"#,
+            r#"{"type":"token_usage_record","payload":{"thread_id":"child","turn_id":"local-new","response_id":"a","usage":{"input_tokens":90,"total_tokens":90}}}"#,
+            r#"{"type":"token_usage_record","payload":{"thread_id":"child","turn_id":"local-new","response_id":"b","usage":{"input_tokens":90,"total_tokens":90}}}"#,
+        ]);
+        let turns=read_turns(&p).unwrap();
+        let calls:Vec<_>=turns.iter().flat_map(|t| &t.calls).collect();
+        assert_eq!(calls.len(),3);
+        assert_eq!(calls.iter().map(|c|c.usage.total).sum::<u64>(),200);
+        assert_ne!(calls[1].message_id, calls[2].message_id);
+    }
+
+    #[test]
+    fn read_turns_normalizes_historical_reasoning_against_reported_total() {
+        for (total,expected) in [(150,30),(170,50)] {
+            let line=serde_json::json!({"type":"event_msg","payload":{"type":"token_count","info":{"total_token_usage":{"input_tokens":100,"output_tokens":50,"reasoning_output_tokens":20,"total_tokens":total}}}}).to_string();
+            let name=format!("sv-codex-reasoning-{total}.jsonl");
+            let p=write_temp(&name,&[&line]);let turns=read_turns(&p).unwrap();
+            assert_eq!(turns[0].calls[0].usage.output_tokens,expected);
+            assert_eq!(turns[0].calls[0].usage.total,total as u64);
+            let _=fs::remove_file(p);
+        }
+    }
+    #[test]
+    fn archived_compressed_ledger_drills_down_and_uses_response_time_not_user_time() {
+        let id="12121212-1212-1212-1212-121212121212";
+        let root=std::env::temp_dir().join(format!("sv-codex-ledger-{}",std::process::id()));
+        let dir=root.join("archived_sessions");fs::create_dir_all(&dir).unwrap();
+        let fp=dir.join(format!("rollout-fixture-{id}.jsonl.zst"));
+        let u=serde_json::json!({"input_tokens":100,"cached_input_tokens":50,"output_tokens":50,"reasoning_output_tokens":20,"total_tokens":150});
+        let rows=[
+            serde_json::json!({"type":"session_meta","payload":{"id":id,"cwd":"p"}}),
+            serde_json::json!({"type":"turn_context","payload":{"turn_id":"T"}}),
+            serde_json::json!({"timestamp":"2026-12-03T15:59:00Z","type":"event_msg","payload":{"type":"user_message","message":"before cutoff"}}),
+            serde_json::json!({"timestamp":"2026-12-03T16:00:01Z","type":"token_usage_record","payload":{"usage":u,"response_id":"R","turn_id":"T","thread_id":id}}),
+            serde_json::json!({"timestamp":"2026-12-03T16:00:02Z","type":"event_msg","payload":{"type":"token_count","info":{"last_token_usage":u,"total_token_usage":u}}})
+        ];
+        let text=rows.map(|r|r.to_string()).join("\n");
+        fs::write(&fp,zstd::encode_all(text.as_bytes(),1).unwrap()).unwrap();
+        let s=stats_session_in(&root,fp.to_str().unwrap()).unwrap();assert_eq!(s.id,id);
+        let turns=read_turns(Path::new(&s.path)).unwrap();
+        let calls:Vec<_>=turns.iter().flat_map(|t|&t.calls).collect();assert_eq!(calls.len(),1);
+        assert_eq!(calls[0].at_ms,Some(1796313601000));
+        assert_eq!((calls[0].usage.input_tokens,calls[0].usage.cache_read_input_tokens,calls[0].usage.output_tokens,calls[0].usage.reasoning_output_tokens,calls[0].usage.total),(50,50,30,20,150));
+        fs::remove_file(fp).unwrap();fs::remove_dir(dir).unwrap();fs::remove_dir(root).unwrap();
+    }
+
+    #[test]
     fn read_turns_handles_codex_usage_reset_between_tasks() {
         crate::stats::pricing::seed_test_prices();
         let p = write_temp(
@@ -3827,7 +4043,7 @@ mod tests {
                 r#"{"type":"event_msg","payload":{"type":"token_count","info":{"total_token_usage":{"input_tokens":50,"cached_input_tokens":0,"output_tokens":5,"reasoning_output_tokens":0,"total_tokens":55},"last_token_usage":{"input_tokens":50,"cached_input_tokens":0,"output_tokens":5,"reasoning_output_tokens":0,"total_tokens":55}}}}"#,
             ],
         );
-        let turns = read_turns(&p);
+        let turns = read_turns(&p).unwrap();
         assert_eq!(turns.len(), 2);
         assert_eq!(turns[0].calls[0].usage.total, 110);
         assert_eq!(turns[1].calls[0].usage.total, 55);
@@ -4222,7 +4438,7 @@ Only after the original task is complete, process this follow-up in the order re
                 r#"{"type":"event_msg","payload":{"type":"token_count","info":{"total_token_usage":{"input_tokens":1000,"cached_input_tokens":0,"output_tokens":500,"reasoning_output_tokens":0,"total_tokens":1500}}}}"#,
             ],
         );
-        let turns = read_turns(&p);
+        let turns = read_turns(&p).unwrap();
         let last_call = turns
             .last()
             .and_then(|t| t.calls.last())
@@ -4257,7 +4473,7 @@ Only after the original task is complete, process this follow-up in the order re
                 r#"{"type":"event_msg","payload":{"type":"token_count","info":{"total_token_usage":{"input_tokens":1000,"cached_input_tokens":200,"output_tokens":500,"reasoning_output_tokens":0,"total_tokens":1700},"last_token_usage":{"input_tokens":1000,"cached_input_tokens":200,"output_tokens":500,"reasoning_output_tokens":0,"total_tokens":1700}}}}"#,
             ],
         );
-        let turns = read_turns(&p);
+        let turns = read_turns(&p).unwrap();
         assert_eq!(turns.len(), 1, "expected exactly 1 turn");
         let calls = &turns[0].calls;
         assert_eq!(
@@ -4296,7 +4512,7 @@ Only after the original task is complete, process this follow-up in the order re
                 r#"{"type":"event_msg","payload":{"type":"token_count","info":{"total_token_usage":{"input_tokens":100,"cached_input_tokens":0,"output_tokens":50,"reasoning_output_tokens":0,"total_tokens":150},"last_token_usage":{"input_tokens":100,"cached_input_tokens":0,"output_tokens":50,"reasoning_output_tokens":0,"total_tokens":150}}}}"#,
             ],
         );
-        let turns = read_turns(&p);
+        let turns = read_turns(&p).unwrap();
         let calls = &turns[0].calls;
         assert_eq!(calls.len(), 1, "expected dedup to drop the second event");
     }
@@ -4317,7 +4533,7 @@ Only after the original task is complete, process this follow-up in the order re
                 r#"{"type":"event_msg","payload":{"type":"token_count","info":{"total_token_usage":{"input_tokens":1000,"cached_input_tokens":0,"output_tokens":500,"reasoning_output_tokens":0,"total_tokens":1500}}}}"#,
             ],
         );
-        let turns = read_turns(&p);
+        let turns = read_turns(&p).unwrap();
         let last_call = turns.last().and_then(|t| t.calls.last()).expect("call");
         assert_eq!(last_call.model, "gpt-5.5");
     }
@@ -4605,7 +4821,7 @@ const result = await tools.apply_patch(patch);"#;
         for p in &projects {
             let sessions = src.discover_stats_sessions(&p.dir_name).unwrap_or_default();
             for s in sessions {
-                let turns = read_turns(std::path::Path::new(&s.path));
+                let turns = read_turns(std::path::Path::new(&s.path)).unwrap();
                 agg.feed_session(&crate::stats::aggregate::SessionFeed {
                     agent: "codex",
                     project_dir_name: &p.dir_name,

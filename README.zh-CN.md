@@ -11,11 +11,15 @@
 
 [English](README.md) · **中文** · [日本語](README.ja.md) · [**文档站**](https://sessions-viewer.js-bridge.com/zh/) · [CHANGELOG](CHANGELOG.md)
 
-<p align="center">一个专为 <strong>Claude Code</strong>、<strong>Codex</strong>、<strong>Grok Build</strong>、<strong>Kimi Code</strong>、<strong>Pi</strong>、<strong>Antigravity CLI</strong> 和 <strong>opencode</strong> 打造的原生桌面浏览器。<br/>在一处读取、搜索并管理七个 CLI 的本地会话记录。</p>
+<p align="center">一个专为 <strong>Claude Code</strong>、<strong>Codex</strong>、<strong>Grok Build</strong>、<strong>Kimi Code</strong>、<strong>Pi</strong>、<strong>Antigravity</strong> 和 <strong>opencode</strong> 打造的原生桌面浏览器。<br/>在一处读取、搜索并管理七个 CLI 的本地会话记录。</p>
 
 <p align="center">另有一整页<strong>工具管理</strong> —— 把散落在各家 agent 的 skills 收拢干净（重复、断链、同一份存了三处），<br/>并接管 MCP server、hooks 与全局指令文件。<a href="https://sessions-viewer.js-bridge.com/zh/tools/"><strong>使用文档 →</strong></a></p>
 
 </div>
+
+### 打开 Antigravity 历史对话
+
+首次使用时，入口依次为 **Antigravity → Codex → Pi → Claude**。打开 Antigravity，点击「历史对话」里的标题即可阅读原始对话，不用选择项目或启动 CLI。升级保留原有入口；如果看不到 Antigravity，可在「设置 → Agent」启用它（已有四项时先关闭一项）。
 
 ### 像在 Codex 里一样找聊天
 
@@ -69,7 +73,7 @@ Sessions Viewer 将本地 agent 会话记录整理成可搜索的工作区。打
 
 ### 支持的会话来源
 
-Claude Code、Codex、Grok Build、Kimi Code、Pi、Antigravity CLI 和 opencode。七种都支持历史浏览、搜索、导出和终端恢复；应用内对话只支持 Claude Code 与 Codex。用量统计取决于记录字段，此处支持的 Antigravity 记录没有用量字段。
+Claude Code、Codex、Grok Build、Kimi Code、Pi、Antigravity CLI 和 opencode。七种都支持历史浏览、搜索、导出和终端恢复；应用内对话只支持 Claude Code 与 Codex。Antigravity 从本地生成数据库读取已记录的用量。只有对话正文时，单列可见回复，不推算 token 或费用。
 
 每一种把会话存在磁盘的什么地方、怎么用命令行直接读，都写在[sessions-viewer.js-bridge.com/zh/agents/](https://sessions-viewer.js-bridge.com/zh/agents/)。
 

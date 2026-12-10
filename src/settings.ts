@@ -325,8 +325,10 @@ export function setLaunchArgs(agent: keyof LaunchArgs, args: string) {
 
 // ---------- Agent 显隐开关 ----------
 // 只用 cc 的用户可以把 codex 关掉，让侧栏/主页的 agent 切换更清爽。
-// 固定顺序决定旧配置超过上限时的保留优先级；至少保留一个启用，否则整个 app 无内容可看。
-export const ALL_AGENTS: Agent[] = ['claude', 'codex', 'grok', 'kimicode', 'pi', 'agy', 'opencode']
+// 界面顺序与旧配置的裁剪规则分开。
+export const ALL_AGENTS: Agent[] = ['agy', 'codex', 'pi', 'grok', 'kimicode', 'opencode', 'claude']
+// Existing oversized preferences keep the same four members they kept before the display reorder.
+const LEGACY_TRIM_ORDER: Agent[] = ['claude', 'codex', 'grok', 'kimicode', 'pi', 'agy', 'opencode']
 export const MAX_ENABLED_AGENTS = 4
 type EnabledAgents = Record<Agent, boolean>
 
@@ -335,7 +337,7 @@ let enabledAgentsWereTrimmed = false
 function limitEnabledAgents(agents: EnabledAgents): EnabledAgents {
   let enabledCount = 0
   const limited = { ...agents }
-  for (const agent of ALL_AGENTS) {
+  for (const agent of LEGACY_TRIM_ORDER) {
     if (!limited[agent]) continue
     if (enabledCount < MAX_ENABLED_AGENTS) {
       enabledCount += 1
@@ -346,12 +348,20 @@ function limitEnabledAgents(agents: EnabledAgents): EnabledAgents {
   return limited
 }
 
+const DEFAULT_ENABLED_AGENTS: EnabledAgents = { agy: true, codex: true, pi: true, grok: false, kimicode: false, opencode: false, claude: true }
+
 function readEnabledAgents(): EnabledAgents {
-  const defaults: EnabledAgents = { claude: true, codex: true, grok: true, kimicode: false, pi: true, agy: false, opencode: false }
   try {
     const v = localStorage.getItem(ENABLED_AGENTS_KEY)
     if (v) {
       const parsed = JSON.parse(v) as Partial<EnabledAgents>
+      const keys = [...ALL_AGENTS, 'kimi'] as const
+      if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed) ||
+          !keys.some(k => typeof (parsed as Record<string, unknown>)[k] === 'boolean') ||
+          keys.some(k => k in parsed && typeof (parsed as Record<string, unknown>)[k] !== 'boolean')) {
+        return { ...DEFAULT_ENABLED_AGENTS }
+      }
+      // Missing flags in an old saved configuration retain their original upgrade defaults.
       const merged: EnabledAgents = {
         claude: parsed.claude ?? true,
         codex: parsed.codex ?? true,
@@ -372,7 +382,7 @@ function readEnabledAgents(): EnabledAgents {
       }
     }
   } catch { /* ignore */ }
-  return defaults
+  return { ...DEFAULT_ENABLED_AGENTS }
 }
 
 export const enabledAgents = ref<EnabledAgents>(readEnabledAgents())
@@ -561,7 +571,7 @@ export function clearAppCache() {
 function readStatsScope(): StatsScope {
   const v = localStorage.getItem(STATS_SCOPE_KEY)
   if (v === 'kimi') return 'kimicode'
-  return v === 'claude' || v === 'codex' || v === 'grok' || v === 'kimicode' || v === 'pi' || v === 'opencode' || v === 'all'
+  return v === 'claude' || v === 'codex' || v === 'grok' || v === 'kimicode' || v === 'pi' || v === 'opencode' || v === 'agy' || v === 'all'
     ? v as StatsScope
     : 'all'
 }
@@ -607,7 +617,7 @@ export function resetSettings() {
   setQuickOpenTarget('session')
   launchArgs.value = { claude: '', codex: '', agy: '', opencode: '', grok: '', kimicode: '', pi: '' }
   localStorage.removeItem(LAUNCH_ARGS_KEY)
-  enabledAgents.value = { claude: true, codex: true, grok: true, kimicode: false, pi: true, agy: false, opencode: false }
+  enabledAgents.value = { ...DEFAULT_ENABLED_AGENTS }
   localStorage.removeItem(ENABLED_AGENTS_KEY)
   setFontScale(FONT_SCALE_DEFAULT)
   applyFontScale()

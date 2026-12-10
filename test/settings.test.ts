@@ -321,9 +321,9 @@ describe('stats scope / range persistence', () => {
     expect(mod.statsRange.value).toBe('months3')
   })
 
-  it('restores a valid persisted scope and range', async () => {
-    const mod = await freshStats({ scope: 'grok', range: 'days7' })
-    expect(mod.statsScope.value).toBe('grok')
+  it.each(['grok','agy'])('restores a valid persisted %s scope and range', async scope => {
+    const mod = await freshStats({ scope, range: 'days7' })
+    expect(mod.statsScope.value).toBe(scope)
     expect(mod.statsRange.value).toBe('days7')
   })
 
@@ -360,78 +360,53 @@ describe('agent visibility (enabledAgents / visibleAgents / setAgentEnabled)', (
     return import('../src/settings')
   }
 
-  it('defaults to Claude, Codex, Grok Build, and Pi when nothing is stored', async () => {
+  const defaults = ['agy', 'codex', 'pi', 'claude']
+  it('uses the fork order and four defaults on first launch', async () => {
     const mod = await freshAgents()
-    expect(mod.visibleAgents.value).toEqual(['claude', 'codex', 'grok', 'pi'])
+    expect(mod.ALL_AGENTS).toEqual(['agy','codex','pi','grok','kimicode','opencode','claude'])
+    expect(mod.visibleAgents.value).toEqual(defaults)
   })
 
-  it('restores a persisted subset, preserving the canonical order', async () => {
-    const mod = await freshAgents(
-      JSON.stringify({ claude: true, codex: false, grok: false, agy: true, opencode: false }),
-    )
-    expect(mod.visibleAgents.value).toEqual(['claude', 'pi', 'agy'])
-  })
-
-  it('treats agents missing from stored data as enabled (new agent rollout)', async () => {
-    // 旧版本存的 JSON 没有 Grok Build / opencode 键 —— 升级后它们应默认可见，
-    // 其它 agent 的用户选择保持不变。
-    const mod = await freshAgents(JSON.stringify({ claude: true, codex: false, agy: false }))
-    expect(mod.visibleAgents.value).toEqual(['claude', 'grok', 'pi'])
-  })
-
-  it('falls back to the default agents when stored data has every agent off', async () => {
-    const mod = await freshAgents(
-      JSON.stringify({ claude: false, codex: false, grok: false, kimi: false, agy: false, opencode: false }),
-    )
-    expect(mod.visibleAgents.value).toEqual(['pi'])
-  })
-
-  it('falls back to all-enabled on corrupt JSON', async () => {
-    const mod = await freshAgents('{not json')
-    expect(mod.visibleAgents.value).toEqual(['claude', 'codex', 'grok', 'pi'])
-  })
-
-  it('keeps only the first four enabled agents from an older oversized preference', async () => {
-    const mod = await freshAgents(
-      JSON.stringify({ claude: true, codex: true, grok: true, kimicode: true, agy: true, opencode: true }),
-    )
-    expect(mod.visibleAgents.value).toEqual(['claude', 'codex', 'grok', 'kimicode'])
-    expect(JSON.parse(localStorage.getItem('enabledAgents:v1')!)).toMatchObject({ agy: false, opencode: false })
-    expect(mod.consumeEnabledAgentsTrimmedNotice()).toBe(true)
+  it('keeps a saved subset after reorder and reload', async () => {
+    const mod = await freshAgents(JSON.stringify({claude:true,codex:false,grok:false,agy:true,opencode:false}))
+    expect(mod.visibleAgents.value).toEqual(['agy','pi','claude'])
     expect(mod.consumeEnabledAgentsTrimmedNotice()).toBe(false)
   })
 
-  it('setAgentEnabled disables an agent and persists', async () => {
-    const mod = await freshAgents()
-    mod.setAgentEnabled('grok', false)
-    expect(mod.visibleAgents.value).toEqual(['claude', 'codex', 'pi'])
-    expect(JSON.parse(localStorage.getItem('enabledAgents:v1')!).grok).toBe(false)
+  it('retains the pre-fork defaults for missing keys in an old preference', async () => {
+    const mod = await freshAgents(JSON.stringify({ claude:true, codex:false, agy:false }))
+    expect(mod.visibleAgents.value).toEqual(['pi','grok','claude'])
   })
 
-  it('refuses to disable the last remaining agent', async () => {
-    const mod = await freshAgents(
-      JSON.stringify({ claude: true, codex: false, grok: false, kimi: false, agy: false, opencode: false }),
-    )
-    mod.setAgentEnabled('claude', false)
+  it.each(['{not json','{}','[]','null','{"agy":"yes"}',JSON.stringify({
+    agy:false,codex:false,pi:false,grok:false,kimicode:false,opencode:false,claude:false,
+  })])('uses defaults for invalid or all-off preferences: %s', async stored => {
+    expect((await freshAgents(stored)).visibleAgents.value).toEqual(defaults)
+  })
+
+  it('trims an oversized old preference by legacy priority before display ordering', async () => {
+    const mod = await freshAgents(JSON.stringify({claude:true,codex:true,grok:true,kimi:true,agy:true,opencode:true}))
+    expect(mod.visibleAgents.value).toEqual(['codex','grok','kimicode','claude'])
+    const saved=localStorage.getItem('enabledAgents:v1')!
+    expect(JSON.parse(saved)).toMatchObject({ agy:false,pi:false,opencode:false })
+    expect(mod.consumeEnabledAgentsTrimmedNotice()).toBe(true)
+    expect((await freshAgents(saved)).visibleAgents.value).toEqual(['codex','grok','kimicode','claude'])
+  })
+
+  it('preserves the four-agent limit and saves explicit choices', async () => {
+    const mod=await freshAgents()
+    mod.setAgentEnabled('grok',true)
+    expect(mod.visibleAgents.value).toEqual(defaults)
+    mod.setAgentEnabled('pi',false)
+    mod.setAgentEnabled('grok',true)
+    expect(mod.visibleAgents.value).toEqual(['agy','codex','grok','claude'])
+    expect(JSON.parse(localStorage.getItem('enabledAgents:v1')!)).toMatchObject({pi:false, grok:true})
+  })
+
+  it('keeps the last enabled entry', async () => {
+    const mod=await freshAgents(JSON.stringify({claude:false,codex:false,grok:false,agy:false,pi:true,opencode:false}))
+    mod.setAgentEnabled('pi',false)
     expect(mod.visibleAgents.value).toEqual(['pi'])
-  })
-
-  it('re-enables a previously hidden agent', async () => {
-    const mod = await freshAgents(
-      JSON.stringify({ claude: true, codex: false, grok: false, kimi: false, agy: false, opencode: false }),
-    )
-    mod.setAgentEnabled('codex', true)
-    expect(mod.visibleAgents.value).toEqual(['claude', 'codex', 'pi'])
-  })
-
-  it('refuses to enable a fifth agent until one is disabled', async () => {
-    const mod = await freshAgents()
-    mod.setAgentEnabled('agy', true)
-    expect(mod.visibleAgents.value).toEqual(['claude', 'codex', 'grok', 'pi'])
-
-    mod.setAgentEnabled('grok', false)
-    mod.setAgentEnabled('agy', true)
-    expect(mod.visibleAgents.value).toEqual(['claude', 'codex', 'pi', 'agy'])
   })
 
   it('preserves legacy launch args and adds an empty Grok Build value', async () => {

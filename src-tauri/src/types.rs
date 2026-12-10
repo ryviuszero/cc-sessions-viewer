@@ -196,7 +196,7 @@ pub struct ProjectInfo {
     pub worktree_name: Option<String>,
 }
 
-#[derive(Serialize, Clone)]
+#[derive(Serialize, Clone, Default)]
 #[serde(rename_all = "camelCase")]
 pub struct SessionMeta {
     pub id: String,
@@ -507,7 +507,10 @@ pub struct ProjectStats {
     pub display_path: String,
     pub session_count: usize,
     pub message_count: usize,
+    pub transcript_response_count: u64,
+    pub unpriced_call_count: u64,
     pub call_count: u64,
+    pub unmetered_call_count: u64,
     pub usage: UsageSummary,
     pub cost_usd: f64,
     pub last_modified: u64,
@@ -537,6 +540,9 @@ pub struct SessionStat {
     pub project_display: String,
     pub title: String,
     pub last_modified: u64,
+    pub transcript_response_count: u64,
+    pub unpriced_call_count: u64,
+    pub unmetered_call_count: u64,
     pub call_count: u64,
     pub usage: UsageSummary,
     pub cost_usd: f64,
@@ -600,6 +606,13 @@ pub struct AgentStats {
     pub scope: String,
     pub session_count: usize,
     pub message_count: usize,
+    /// Model response records with no token or cost measurements in the transcript.
+    #[serde(default)]
+    pub unmetered_call_count: u64,
+    pub transcript_response_count: u64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub source_directory: Option<String>,
+    pub unreadable_sources: usize,
     pub call_count: u64,
     /// 至少出现过一条会话的 UTC 天数。
     pub days_active: usize,
@@ -609,8 +622,10 @@ pub struct AgentStats {
     pub unpriced_call_count: u64,
     /// 使用 Grok 官方旗舰价估算的真实 API 调用数；不等于第三方实际账单。
     pub estimated_call_count: u64,
-    /// Calls whose cost came from Pi's persisted `usage.cost.total`.
+    /// Calls with a recorded dollar amount, including known zero.
     pub recorded_call_count: u64,
+    pub review_included_count: u64,
+    pub review_reference_count: u64,
     /// Calls priced by the strict provider/model catalog fallback.
     pub catalog_call_count: u64,
     /// 顶层 cache 命中率（cache_read / (input + cache_read + cache_creation)）。

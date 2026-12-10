@@ -190,6 +190,7 @@ import {
   migratePaneProjectKey,
   type SplitDir,
 } from './panes'
+import { startupSelection } from './startupSelection'
 import { projectsDirty, markProjectsDirty } from './projectsRefresh'
 import { paneViewsOf } from './paneRegistry'
 import { PaneActionsKey, type PaneActions } from './paneActions'
@@ -4158,7 +4159,8 @@ const onBeforeUnload = () => {
 onMounted(() => {
   if (consumeEnabledAgentsTrimmedNotice()) notify(t('toast.agentsTrimmed'))
   // 恢复上次退出时的侧栏导航状态
-  const nav = loadSavedNav()
+  const savedVT = loadSavedViewTabs()
+  const { nav, terminal: hydrateTarget } = startupSelection(loadSavedNav(), visibleAgents.value, savedVT, savedTabs.value)
   if (nav) {
     agent.value = nav.agent
     activeDir.value = nav.activeDir
@@ -4173,19 +4175,9 @@ onMounted(() => {
   api.cleanupPtyChildren().catch(() => {}).then(() => loadProjects()).then(async () => {
     // 退出时停在终端 tab → 先按该 tab 的项目为准定位它（nav.activeDir 可能因竞态不一致），
     // 但**不**马上水合 —— 先把 View tab 恢复成背景，再把终端 tab 顶到前面。
-    let hydrateTarget: SavedTab | undefined
-    if ((nav?.activeSessionPath || nav?.activeSavedIndex != null) && nav?.view === 'tui') {
-      if (nav.activeSavedIndex != null) {
-        const noPath = savedTabs.value.filter((s) => !s.sessionPath)
-        hydrateTarget = noPath[nav.activeSavedIndex] ?? noPath[0]
-      } else {
-        hydrateTarget = savedTabs.value.find((s) => s.sessionPath === nav.activeSessionPath)
-      }
-      if (hydrateTarget) activeDir.value = hydrateTarget.projectKey
-    }
+    if (hydrateTarget) activeDir.value = hydrateTarget.projectKey
     if (activeDir.value) await refreshSessions()
     // 恢复上次退出时的 view tabs（session read + chat 元数据）
-    const savedVT = loadSavedViewTabs()
     const savedChatTabs = savedVT.tabs.filter(t => t.type === 'chat')
     let restoredActiveIdx: number | null = null
     const activeTabs: ViewTab[] = []
@@ -4316,7 +4308,7 @@ onMounted(() => {
       }
     }
     // 所有 tab 恢复完毕后，再统一设置 active（createViewTab 会自动激活最后一个，需要修正）
-    if (restoredActiveIdx != null) {
+    if (nav?.view === 'view' && restoredActiveIdx != null) {
       setActiveViewTab(restoredActiveIdx)
     } else if (savedVT.tabs.length > 0 && nav?.view !== 'view') {
       setActiveViewTab(null)
@@ -4790,6 +4782,11 @@ onUnmounted(() => {
 // 全局搜索命中：跳到对应项目并打开会话；正文命中再滚到目标消息并触发闪烁动画。
 // 如果命中所在项目不在已加载列表里（极少见 —— list_projects 通常涵盖全部），
 // Keep real cwd and the original transcript when opening from the logical tree.
+async function openAgyHistory(row: api.AgyHistoryRow) {
+  if (agent.value !== 'agy') return
+  const list = activeDir.value !== row.projectKey ? selectProject(row.projectKey, { openingChat:true }) : undefined
+  if (activeDir.value === row.projectKey) await Promise.all([list, openChat(row.session)])
+}
 let sidebarOpenRequest = 0
 async function openCodexSidebarRow(row: api.CodexSidebarRow) {
   const request = ++sidebarOpenRequest
@@ -4903,6 +4900,7 @@ provide<PaneActions>(PaneActionsKey, {
   batchDeleteSessions,
   batchExportSessions,
   selectProject,
+  openAgyHistory,
   switchAgent,
   openRepo,
 })

@@ -334,13 +334,19 @@ onUnmounted(() => {
   window.removeEventListener('pointerdown', onDocumentPointerDown, true)
 })
 
-const pricingReady = computed(() => pricingStatus.value.loaded)
-const pricingErrored = computed(
-  () => !pricingStatus.value.loaded && !!pricingStatus.value.lastError,
-)
-const pricingLoading = computed(
-  () => !pricingStatus.value.loaded && !pricingStatus.value.lastError,
-)
+const activityOnly = computed(() => !!stats.value?.transcriptResponseCount && !stats.value.callCount)
+const noTariff = computed(() => !!stats.value?.callCount &&
+  (stats.value.unpricedCallCount || 0) + (stats.value.unmeteredCallCount || 0) === stats.value.callCount)
+const readsLedger = computed(() => ['all','agy','codex'].includes(props.session?.agent ?? scope.value))
+// A catalog can change estimates, never the usage observed in local sessions.
+watch(() => pricingStatus.value.loaded, (loaded, before) => { if (loaded && !before) refresh() })
+
+type CostCoverage = { costUsd:number; unpricedCallCount?:number; unmeteredCallCount?:number; callCount:number; transcriptResponseCount?:number }
+function coveredCost(row:CostCoverage, unknown = '—', estimated = false):string {
+  const unavailable=(row.unpricedCallCount || 0)+(row.unmeteredCallCount || 0)
+  if ((unavailable>0 && unavailable===row.callCount) || (!row.callCount && row.transcriptResponseCount)) return unknown
+  return fmtUsd(row.costUsd)+(estimated ? '~' : '')+(unavailable || row.transcriptResponseCount ? '+' : '')
+}
 
 async function retryPricing() {
   try {
@@ -391,20 +397,17 @@ const isEmpty = computed(
 const headerLine = computed(() => {
   const s = stats.value
   if (!s) return null
-  const costSuffix = `${s.estimatedCallCount > 0 ? '~' : ''}${s.unpricedCallCount > 0 ? '+' : ''}`
+  const unmeasured = s.callCount > 0 && s.unmeteredCallCount === s.callCount
   return {
-    cost: s.unpricedCallCount === s.callCount
-      && s.unpricedCallCount > 0
-      && s.estimatedCallCount === 0
-      ? t('stats.pricing.unknownShort')
-      : `${fmtUsd(s.costUsd)}${costSuffix}`,
-    calls: s.callCount.toLocaleString(),
+    cost: coveredCost(s, t('stats.pricing.unknownShort'), s.estimatedCallCount > 0),
+    calls: (activityOnly.value ? s.transcriptResponseCount : s.callCount).toLocaleString(),
     sessions: s.sessionCount.toLocaleString(),
-    cacheHit: pct(s.cacheHitRate),
-    tokensIn: formatTokens(s.usage.inputTokens),
-    tokensOut: formatTokens(s.usage.outputTokens),
-    cached: formatTokens(s.usage.cacheReadInputTokens),
-    written: formatTokens(s.usage.cacheCreationInputTokens),
+    cacheHit: unmeasured ? '—' : pct(s.cacheHitRate),
+    tokensIn: unmeasured ? '—' : formatTokens(s.usage.inputTokens),
+    tokensOut: unmeasured ? '—' : formatTokens(s.usage.outputTokens + (readsLedger.value ? s.usage.reasoningOutputTokens : 0)),
+    thinking: unmeasured ? '—' : formatTokens(s.usage.reasoningOutputTokens),
+    cached: unmeasured ? '—' : formatTokens(s.usage.cacheReadInputTokens),
+    written: unmeasured ? '—' : formatTokens(s.usage.cacheCreationInputTokens),
   }
 })
 
@@ -509,6 +512,8 @@ function asAgent(name: string): Agent {
                 class="stats-pill"
                 :class="{ active: scope === s.value, 'stats-pill-agent': s.value !== 'all' }"
                 v-tooltip="s.value !== 'all' ? t(s.key) : ''"
+                :aria-label="t(s.key)"
+                :aria-pressed="scope === s.value"
                 @click="scope = s.value"
               >
                 <component :is="agentIcons[s.value as Agent]" v-if="s.value !== 'all'" />
@@ -618,7 +623,7 @@ function asAgent(name: string): Agent {
 
     <!-- Hero 顶栏：scope/range 标签 + 4 个 KPI 卡片（cost / calls / sessions / cache hit）+ 副 token 行 -->
     <!-- 价格表没就绪时不渲染 hero —— hero 里那一坨 cost 都是 0，避免歧义。 -->
-    <div class="stats-hero" v-if="headerLine && pricingReady">
+    <div class="stats-hero" v-if="headerLine">
       <div class="stats-hero-row">
         <template v-if="isSession">
           <span class="stats-hero-scope">{{ props.session?.title || t('stats.sessionTitle') }}</span>
@@ -634,7 +639,7 @@ function asAgent(name: string): Agent {
           }}
         </span>
         <div
-          v-if="stats?.unpricedCallCount || stats?.estimatedCallCount || stats?.recordedCallCount"
+          v-if="stats?.unpricedCallCount || stats?.estimatedCallCount || stats?.recordedCallCount || stats?.reviewIncludedCount || stats?.reviewReferenceCount || (readsLedger && stats?.catalogCallCount)"
           class="stats-hero-warnings"
         >
           <span v-if="stats?.unpricedCallCount" class="stats-hero-warning">
@@ -643,13 +648,16 @@ function asAgent(name: string): Agent {
           <span v-if="stats?.estimatedCallCount" class="stats-hero-warning estimated">
             {{ t('stats.pricing.estimated', { n: stats?.estimatedCallCount ?? 0 }) }}
           </span>
+          <span v-if="stats?.reviewIncludedCount" class="stats-hero-warning">{{ t('meter.reviewIncluded', {n: stats.reviewIncludedCount}) }}</span>
+          <span v-if="stats?.reviewReferenceCount" class="stats-hero-warning">{{ t('meter.reviewReference', {n: stats.reviewReferenceCount}) }}</span>
+          <span v-if="readsLedger && stats?.catalogCallCount" class="stats-hero-warning">{{ t('meter.catalog') }}</span>
           <span v-if="stats?.recordedCallCount" class="stats-hero-warning recorded">
             {{ t('stats.pricing.recorded', { n: stats?.recordedCallCount ?? 0 }) }}
           </span>
         </div>
       </div>
       <div class="kpi-grid">
-        <div class="kpi-card kpi-card--brand">
+        <div v-if="!activityOnly" class="kpi-card kpi-card--brand">
           <div class="kpi-card-icon"><IconWallet /></div>
           <div class="kpi-card-meta">
             <div class="kpi-card-label">{{ t('stats.header.cost') }}</div>
@@ -659,7 +667,7 @@ function asAgent(name: string): Agent {
         <div class="kpi-card">
           <div class="kpi-card-icon"><IconActivity /></div>
           <div class="kpi-card-meta">
-            <div class="kpi-card-label">{{ t('stats.header.calls') }}</div>
+            <div class="kpi-card-label">{{ t(activityOnly ? 'agy.responses' : 'stats.header.calls') }}</div>
             <div class="kpi-card-num">{{ headerLine.calls }}</div>
           </div>
         </div>
@@ -670,7 +678,7 @@ function asAgent(name: string): Agent {
             <div class="kpi-card-num">{{ headerLine.sessions }}</div>
           </div>
         </div>
-        <div class="kpi-card">
+        <div v-if="!activityOnly" class="kpi-card">
           <div class="kpi-card-icon"><IconZap /></div>
           <div class="kpi-card-meta">
             <div class="kpi-card-label">{{ t('stats.header.cacheHit') }}</div>
@@ -678,34 +686,26 @@ function asAgent(name: string): Agent {
           </div>
         </div>
       </div>
-      <div class="stats-hero-tokens">
-        <span><strong>{{ headerLine.tokensIn }}</strong> {{ t('stats.header.tokensIn') }}</span>
+      <p v-if="stats?.unreadableSources" class="stats-coverage">{{ t('meter.unreadable', { n: stats.unreadableSources }) }}</p>
+      <p v-if="stats?.transcriptResponseCount || stats?.unmeteredCallCount" class="stats-coverage">{{ t('agy.metering', {n: stats?.transcriptResponseCount ?? 0, m:stats?.unmeteredCallCount ?? 0}) }}</p>
+      <div v-if="!activityOnly" class="stats-hero-tokens">
+        <span><strong>{{ headerLine.tokensIn }}</strong> {{ t(readsLedger ? 'meter.input' : 'stats.header.tokensIn') }}</span>
         <span class="kpi-sep" />
-        <span><strong>{{ headerLine.tokensOut }}</strong> {{ t('stats.header.tokensOut') }}</span>
+        <span><strong>{{ headerLine.tokensOut }}</strong> {{ t(readsLedger ? 'meter.output' : 'stats.header.tokensOut') }}</span>
         <span class="kpi-sep" />
+        <template v-if="readsLedger"><span><strong>{{ headerLine.thinking }}</strong> {{ t('meter.thinking') }}</span><span class="kpi-sep" /></template>
         <span><strong>{{ headerLine.cached }}</strong> {{ t('stats.header.cached') }}</span>
         <span class="kpi-sep" />
         <span><strong>{{ headerLine.written }}</strong> {{ t('stats.header.written') }}</span>
       </div>
     </div>
 
-    <!-- 价格表加载失败 —— 优先级最高：没有价格 cost 全是 0，stats 没意义。
-         一行说明 + 一个 Retry 按钮（调 refresh_pricing Tauri 命令重拉一次）。 -->
-    <div v-if="pricingErrored" class="stats-empty error">
-      <div>{{ t('stats.pricing.error') }}</div>
-      <button class="btn" style="margin-top: 12px" @click="retryPricing">
-        {{ t('stats.pricing.retry') }}
-      </button>
+    <div v-if="!pricingStatus.loaded && pricingStatus.lastError" class="stats-coverage">
+      {{ t('stats.pricing.error') }}
+      <button class="btn" @click="retryPricing">{{ t('stats.pricing.retry') }}</button>
     </div>
 
-    <!-- 价格表还在拉（启动期 / 用户点过 Retry）—— 复用 scan loading 视觉 -->
-    <div v-else-if="pricingLoading" class="stats-empty">
-      <div class="big"><StatsLoadingIcon /></div>
-      <div class="stats-loading-dots">{{ t('stats.pricing.loading').replace(/[.…]+$/, '') }}</div>
-    </div>
-
-    <!-- 扫描错误 -->
-    <div v-else-if="stage === 'error'" class="stats-empty error">
+    <div v-if="stage === 'error'" class="stats-empty error">
       <div>{{ t('stats.error', { e: error }) }}</div>
     </div>
 
@@ -719,9 +719,22 @@ function asAgent(name: string): Agent {
     <div v-else-if="isEmpty" class="stats-empty">
       <div class="big"><IconChart /></div>
       <div>{{ t('stats.empty') }}</div>
+      <div v-if="scope === 'codex' && stats?.sourceDirectory">Codex · <code>{{ stats.sourceDirectory }}</code></div>
     </div>
 
     <!-- 主体 -->
+    <div v-else-if="activityOnly && stats" class="stats-body">
+      <div v-if="!isSession" class="stats-block">
+        <div class="stats-block-title">{{ t('agy.history') }}</div>
+        <div class="bar-list bar-list-sessions">
+          <button v-for="s in stats.topSessions" :key="s.sessionId" :disabled="!s.path" class="bar-row"
+            @click="s.path && emit('open-session', asAgent(s.agent), s.path, s.title)">
+            <span class="bar-name">{{ s.title || s.sessionId }}</span>
+            <span class="bar-meta">{{ fmtNum(s.transcriptResponseCount) }} {{ t('agy.responses') }}</span>
+          </button>
+        </div>
+      </div>
+    </div>
     <div v-else-if="stats" class="stats-body">
       <!-- 行 1：Daily activity 折线/柱状 + By Project bar list（session 模式下只剩 Daily）-->
       <div class="stats-row" :class="{ 'stats-row-cols': !isSession }">
@@ -729,6 +742,14 @@ function asAgent(name: string): Agent {
           <div class="stats-block-title">{{ t('stats.daily.title') }}</div>
           <div v-if="emptyHint(stats.dailyActivity)" class="stats-block-empty">
             {{ t('stats.daily.empty') }}
+          </div>
+          <div v-else-if="noTariff" class="bar-list">
+            <div v-for="day in stats.dailyActivity" :key="day.date" class="bar-row no-click">
+              <div class="bar-name">{{ day.date }}</div>
+              <div class="bar-track"><div class="bar-fill" :style="{width: (day.tokens/maxOf(stats!.dailyActivity,d=>d.tokens)*100)+'%'}" /></div>
+              <div class="bar-val">{{ formatTokens(day.tokens) }} Tokens</div>
+              <div class="bar-meta">{{ fmtNum(day.callCount) }} {{ t('stats.header.calls') }}</div>
+            </div>
           </div>
           <div v-else class="stats-chart">
             <StatsDailyChart
@@ -758,11 +779,11 @@ function asAgent(name: string): Agent {
                 <div
                   class="bar-fill"
                   :style="{
-                    width: `${(p.costUsd / maxOf(stats!.projects, (x) => x.costUsd)) * 100}%`,
+                    width: `${((noTariff ? p.usage.total : p.costUsd) / maxOf(stats!.projects, (x) => noTariff ? x.usage.total : x.costUsd)) * 100}%`,
                   }"
                 />
               </div>
-              <div class="bar-val">{{ fmtUsd(p.costUsd) }}</div>
+              <div class="bar-val">{{ noTariff ? formatTokens(p.usage.total) + ' Tokens' : coveredCost(p) }}</div>
               <div class="bar-meta">{{ fmtNum(p.sessionCount) }}</div>
             </div>
           </div>
@@ -776,13 +797,13 @@ function asAgent(name: string): Agent {
         <div v-else class="bar-list bar-list-sessions">
           <div
             v-for="s in stats.topSessions"
-            :key="s.path"
+            :key="s.sessionId"
             class="bar-row"
-            role="button"
-            tabindex="0"
+            :role="s.path ? 'button' : undefined"
+            :tabindex="s.path ? 0 : undefined"
             v-tooltip="`${s.path}`"
-            @click="emit('open-session', asAgent(s.agent), s.path, s.title)"
-            @keydown.enter.prevent="emit('open-session', asAgent(s.agent), s.path, s.title)"
+            @click="s.path && emit('open-session', asAgent(s.agent), s.path, s.title)"
+            @keydown.enter.prevent="s.path && emit('open-session', asAgent(s.agent), s.path, s.title)"
           >
             <div class="bar-date">{{ formatTime(s.lastModified) }}</div>
             <div class="bar-name">{{ shortName(s.projectDisplay) }}</div>
@@ -791,11 +812,11 @@ function asAgent(name: string): Agent {
               <div
                 class="bar-fill"
                 :style="{
-                  width: `${(s.costUsd / maxOf(stats!.topSessions, (x) => x.costUsd)) * 100}%`,
+                  width: `${((noTariff ? s.usage.total : s.costUsd) / maxOf(stats!.topSessions, (x) => noTariff ? x.usage.total : x.costUsd)) * 100}%`,
                 }"
               />
             </div>
-            <div class="bar-val">{{ fmtUsd(s.costUsd) }}</div>
+            <div class="bar-val">{{ noTariff ? formatTokens(s.usage.total) + ' Tokens' : coveredCost(s) }}</div>
             <div class="bar-meta">{{ fmtNum(s.callCount) }}</div>
           </div>
         </div>
@@ -806,6 +827,11 @@ function asAgent(name: string): Agent {
         <div class="stats-block stats-block-chart">
           <div class="stats-block-title">{{ t('stats.byActivity.title') }}</div>
           <div v-if="emptyHint(stats.byActivity)" class="stats-block-empty">—</div>
+          <div v-else-if="noTariff" class="bar-list">
+            <div v-for="m in stats.byActivity" :key="m.key" class="bar-row no-click">
+              <div class="bar-name">{{ t(`stats.activity.${m.key}`) }}</div><div class="bar-val">{{ fmtNum(m.callCount) + ' ' + t('stats.header.calls') }}</div>
+            </div>
+          </div>
           <div v-else class="stats-chart stats-chart-tall">
             <StatsActivityChart
               :key="`${scope}-${range}-activity`"
@@ -822,6 +848,11 @@ function asAgent(name: string): Agent {
             {{ t('stats.pricing.modelsEstimated', { n: estimatedModels.length }) }}
           </div>
           <div v-if="emptyHint(stats.byModel)" class="stats-block-empty">—</div>
+          <div v-else-if="noTariff" class="bar-list">
+            <div v-for="m in stats.byModel" :key="m.model" class="bar-row no-click">
+              <div class="bar-name">{{ m.label }}</div><div class="bar-val">{{ formatTokens(m.usage.total) + ' Tokens' }}</div>
+            </div>
+          </div>
           <div v-else class="stats-chart stats-chart-tall">
             <StatsModelChart
               :key="`${scope}-${range}-model`"

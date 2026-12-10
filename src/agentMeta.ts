@@ -52,8 +52,8 @@ export const AGENT_META: Record<Agent, AgentMeta> = {
     },
   },
   agy: {
-    label: 'Antigravity CLI',
-    shortLabel: 'agy',
+    label: 'Antigravity',
+    shortLabel: 'Antigravity',
     cliName: 'agy',
     capabilities: {
       history: true,
@@ -61,7 +61,7 @@ export const AGENT_META: Record<Agent, AgentMeta> = {
       guiChat: false,
       worktree: false,
       hooks: true,
-      stats: false,
+      stats: true,
       pricing: false,
     },
   },

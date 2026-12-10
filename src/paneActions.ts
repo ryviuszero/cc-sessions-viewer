@@ -17,6 +17,7 @@ import type { TerminalTab, SavedTab } from './terminals'
 import type { ChatHistoryEntry } from './chatInputHistory'
 
 export interface PaneActions {
+  openAgyHistory: (row: import('./api').AgyHistoryRow) => Promise<void>
   // —— TerminalStrip ——
   onTuiListClick: () => void
   onTuiViewTabClick: (uiId: number) => void
